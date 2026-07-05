@@ -19,6 +19,7 @@ from app.emoji_backfill import EmojiBackfiller
 from app.firestore_client import FirestoreClient
 from app.gemini import GeminiClient, make_slug
 from app.merge import merge_results
+from app.off import OpenFoodFactsClient
 from app.silpo import SilpoClient
 from app.text import strip_brand_from_name
 from app.zakaz import ZakazClient, gtin14
@@ -57,6 +58,7 @@ silpo = SilpoClient(
     branch_id=settings.silpo_branch_id,
     max_concurrent_detail=settings.silpo_max_concurrent_detail,
 )
+off = OpenFoodFactsClient(settings.http_timeout_seconds)
 gemini = GeminiClient(settings.gemini_api_key, settings.gemini_model)
 firestore_client = FirestoreClient(settings.firebase_project_id)
 emoji_gemini = (
@@ -111,6 +113,7 @@ async def lifespan(app: FastAPI):
         pass
     await zakaz.close()
     await silpo.close()
+    await off.close()
     await db.close()
     logger.info("👋 Caloriest API stopped")
 
@@ -231,7 +234,10 @@ def _payload(row: dict, cached: bool, found: bool = True, barcode: Optional[str]
 
 
 def _slug_for(mapped: dict) -> str:
-    return f"zakaz:{mapped['ean']}" if mapped["provenance"] == "zakaz" else f"silpo:{mapped['id']}"
+    prov = mapped["provenance"]
+    if prov == "silpo":
+        return f"silpo:{mapped['id']}"
+    return f"{prov}:{mapped['ean']}"
 
 
 async def _cache_mapped(mapped: dict) -> dict:
@@ -292,9 +298,11 @@ async def product(slug: str, name: Optional[str] = None, brand: Optional[str] = 
     if row:
         return _payload(row, cached=True)
 
-    if slug.startswith("zakaz:"):
+    if slug.startswith("zakaz:") or slug.startswith("off:"):
         ean = slug.split(":", 1)[1]
         mapped = await zakaz.barcode(ean)
+        if not mapped:
+            mapped = await off.barcode(ean)
         if not mapped:
             return JSONResponse({"found": False, "slug": slug, "reason": "not_found"}, status_code=404)
         row = await _cache_mapped(mapped)
@@ -319,37 +327,11 @@ async def barcode(ean: str):
         return _payload(row, cached=True, barcode=ean)
 
     mapped = await zakaz.barcode(ean)
+    if not mapped:
+        mapped = await off.barcode(ean)
     if mapped:
         row = await _cache_mapped(mapped)
         return _payload(row, cached=False, barcode=ean)
-
-    if gemini.enabled:
-        try:
-            data = await gemini.lookup_barcode(ean)
-        except Exception as e:
-            logger.warning(f"⚠️ gemini barcode '{ean}' error: {e}")
-            data = None
-        if data and data.get("found") and _num(data.get("calories")) is not None:
-            is_liquid = bool(data.get("is_liquid"))
-            slug = make_slug(data.get("brand"), data.get("product_name"))
-            row = await db.upsert_product(
-                slug,
-                data.get("product_name"),
-                data.get("brand"),
-                _num(data.get("calories")),
-                _num(data.get("protein")),
-                _num(data.get("fat")),
-                _num(data.get("carbs")),
-                barcode=ean,
-                is_liquid=is_liquid,
-                unit="ml" if is_liquid else "g",
-                source="gemini",
-                default_serving_g=_num(data.get("serving_g")),
-                serving_name=data.get("serving_name"),
-                emoji=data.get("emoji"),
-            )
-            logger.info(f"🤖 barcode {ean} resolved via gemini fallback")
-            return _payload(row, cached=False, barcode=ean)
 
     return JSONResponse({"found": False, "barcode": ean}, status_code=404)
 
