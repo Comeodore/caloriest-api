@@ -1,16 +1,20 @@
 from functools import lru_cache
 from pydantic_settings import BaseSettings
 
-BASE_URL = "https://www.tablycjakalorijnosti.com.ua"
-AUTOCOMPLETE_PATH = "/autocomplete/foodstuff-activity-meal"
-DETAIL_PREFIX = "/stravy/"
-USER_AGENT = "Caloriest/1.0 (hello@caloriest.app)"
-
 
 class Settings(BaseSettings):
     database_url: str
     http_timeout_seconds: float = 20.0
-    search_page_size: int = 20
+
+    zakaz_search_store: str = "482010105"
+    zakaz_barcode_stores: str = "482010105,48246401,48215611"
+    zakaz_search_limit: int = 30
+
+    silpo_branch_id: str = "1ed43e73-051b-6842-a111-a5ad042eb496"
+    silpo_search_limit: int = 12
+    silpo_enrich_top_k: int = 8
+    silpo_max_concurrent_detail: int = 5
+
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
     gemini_neg_cache_days: int = 1

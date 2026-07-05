@@ -16,9 +16,15 @@ calorie-tracking app whose users are in UKRAINE. Using web search, find
 current nutrition data for the requested product.
 
 Strict rules:
+0. BARCODE MODE. If the query is (or contains) a bare numeric EAN/UPC
+   barcode of 8-14 digits, treat it as a barcode lookup: identify the ONE
+   exact product carrying that barcode and sold in Ukraine, then return its
+   nutrition. Echo the digits back in the "barcode" field. If you cannot
+   confidently match the barcode to a specific product, return
+   "found": false - never guess a product from an unmatched barcode.
 1. The consumption market is Ukraine. Prioritise Ukrainian sources:
-   manufacturer sites, Ukrainian supermarket product pages (ATB, Silpo,
-   Novus, Auchan, Rozetka, Varus, METRO, zakaz.ua), and authoritative
+   manufacturer sites, Ukrainian supermarket product pages (Silpo, Novus,
+   Auchan, ATB, Rozetka, Varus, METRO, zakaz.ua), and authoritative
    nutrition databases. Prefer the product variant actually sold in
    Ukraine. Never invent numbers.
 2. Take strict numbers (int/float) directly from the source. Do not use
@@ -62,6 +68,7 @@ The response structure must be exactly:
   "found": true,
   "product_name": "full official product name",
   "brand": "brand or null",
+  "barcode": "the EAN/UPC digits if the query was a barcode, else null",
   "is_liquid": false,
   "calories": 0,
   "protein": 0.0,
@@ -227,6 +234,9 @@ class GeminiClient:
                     await asyncio.sleep(2.0 * attempt)
                     continue
                 raise
+
+    async def lookup_barcode(self, ean: str) -> dict:
+        return await self.lookup(f"barcode (EAN) {ean}")
 
     async def lookup(self, query: str) -> dict:
         last_exc = None

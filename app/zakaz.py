@@ -1,0 +1,130 @@
+import asyncio
+import logging
+import re
+from typing import Optional
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+BASE_URL = "https://stores-api.zakaz.ua"
+USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"
+_NUM = re.compile(r"[-+]?\d+(?:[.,]\d+)?")
+_LIQUID_UNIT = re.compile(r"\b(мл|ml|л|l)\b", re.IGNORECASE)
+
+
+def _num(v) -> Optional[float]:
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    m = _NUM.search(str(v))
+    if not m:
+        return None
+    try:
+        return float(m.group().replace(",", "."))
+    except ValueError:
+        return None
+
+
+def _nutrition(nf: Optional[dict]) -> dict:
+    nf = nf or {}
+    return {
+        "kcal": _num(nf.get("ingredient_energy")),
+        "protein": _num(nf.get("ingredient_protein")),
+        "fat": _num(nf.get("ingredient_fat")),
+        "carbs": _num(nf.get("ingredient_carbohydrates")),
+    }
+
+
+def _is_liquid(item: dict) -> Optional[bool]:
+    unit = (item.get("unit") or "").strip().lower()
+    if unit in ("мл", "ml", "л", "l"):
+        return True
+    if unit in ("г", "g", "гр", "кг", "kg"):
+        return False
+    volume = item.get("volume")
+    if isinstance(volume, str) and _LIQUID_UNIT.search(volume):
+        return True
+    return None
+
+
+def _map_product(item: dict, store_id: str) -> Optional[dict]:
+    per100 = _nutrition(item.get("nutrition_facts"))
+    producer = item.get("producer") or {}
+    brand = producer.get("trademark") if isinstance(producer, dict) else None
+    ean = item.get("ean")
+    return {
+        "provenance": "zakaz",
+        "store": store_id,
+        "ean": ean,
+        "slug": ean,
+        "name": (item.get("title") or "").strip() or None,
+        "brand": (brand or "").strip() or None,
+        "per100g": per100,
+        "isLiquid": _is_liquid(item),
+        "weight": _num(item.get("weight")),
+        "country": (item.get("country") or None),
+        "hasNutrition": per100["kcal"] is not None,
+    }
+
+
+class ZakazClient:
+    def __init__(self, timeout: float, search_store: str, barcode_stores: list):
+        self._search_store = search_store
+        self._barcode_stores = barcode_stores
+        self._client = httpx.AsyncClient(
+            base_url=BASE_URL,
+            headers={"User-Agent": USER_AGENT, "Accept-Language": "uk", "Accept": "application/json"},
+            timeout=timeout,
+            follow_redirects=True,
+        )
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    async def search(self, query: str, limit: int = 30, page: int = 0) -> list:
+        params = {"q": query}
+        if page and page > 0:
+            params["page"] = page
+        try:
+            r = await self._client.get(
+                f"/stores/{self._search_store}/products/search/",
+                params=params,
+            )
+            if r.status_code != 200:
+                logger.warning(f"⚠️ zakaz search '{query}' status {r.status_code}")
+                return []
+            results = (r.json() or {}).get("results") or []
+        except Exception as e:
+            logger.warning(f"⚠️ zakaz search '{query}' error: {e}")
+            return []
+        out = []
+        for item in results[:limit]:
+            mapped = _map_product(item, self._search_store)
+            if mapped and mapped["hasNutrition"] and mapped["name"]:
+                out.append(mapped)
+        logger.info(f"🛒 zakaz search '{query}' -> {len(out)}/{len(results)} with nutrition")
+        return out
+
+    async def _product_in_store(self, store_id: str, ean: str) -> Optional[dict]:
+        try:
+            r = await self._client.get(f"/stores/{store_id}/products/{ean}/")
+            if r.status_code != 200:
+                return None
+            product = (r.json() or {}).get("product")
+            if not product:
+                return None
+            return _map_product(product, store_id)
+        except Exception as e:
+            logger.warning(f"⚠️ zakaz product {store_id}/{ean} error: {e}")
+            return None
+
+    async def barcode(self, ean: str) -> Optional[dict]:
+        for store_id in self._barcode_stores:
+            mapped = await self._product_in_store(store_id, ean)
+            if mapped and mapped["hasNutrition"]:
+                logger.info(f"🔎 zakaz barcode {ean} found in store {store_id}")
+                return mapped
+        logger.info(f"🔎 zakaz barcode {ean} not found (checked {len(self._barcode_stores)} stores)")
+        return None

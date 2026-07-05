@@ -1,9 +1,23 @@
 import re
 import unicodedata
 
+_PKG = re.compile(r"\d+[.,]?\d*\s*(мл|ml|л|l|г|g|гр|кг|kg|шт|мг|mg)\b", re.IGNORECASE)
+_KEEP = re.compile(r"[^\w.\s]", re.UNICODE)
+
 
 def _fold(s: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c)).casefold()
+
+
+def dedup_key(name, brand) -> str:
+    core = strip_brand_from_name(name, brand) or (name or "")
+    s = _fold(f"{brand or ''} {core}")
+    s = _PKG.sub(" ", s)
+    s = s.replace(",", ".")
+    s = _KEEP.sub(" ", s)
+    tokens = [t.strip(".") for t in s.split()]
+    tokens = [t for t in tokens if len(t) >= 2]
+    return " ".join(sorted(set(tokens)))
 
 
 def strip_brand_from_name(name, brand):

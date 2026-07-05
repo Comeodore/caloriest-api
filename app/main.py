@@ -18,8 +18,10 @@ from app.db import Database
 from app.emoji_backfill import EmojiBackfiller
 from app.firestore_client import FirestoreClient
 from app.gemini import GeminiClient, make_slug
+from app.merge import merge_results
+from app.silpo import SilpoClient
 from app.text import strip_brand_from_name
-from app.tk import TKClient
+from app.zakaz import ZakazClient
 
 SHARE_TTL_DAYS = 30
 MAX_SHARE_DISHES = 15
@@ -45,7 +47,16 @@ logger = logging.getLogger(__name__)
 
 settings = get_settings()
 db = Database(settings.database_url)
-tk = TKClient(settings.http_timeout_seconds)
+zakaz = ZakazClient(
+    settings.http_timeout_seconds,
+    search_store=settings.zakaz_search_store,
+    barcode_stores=[s.strip() for s in settings.zakaz_barcode_stores.split(",") if s.strip()],
+)
+silpo = SilpoClient(
+    settings.http_timeout_seconds,
+    branch_id=settings.silpo_branch_id,
+    max_concurrent_detail=settings.silpo_max_concurrent_detail,
+)
 gemini = GeminiClient(settings.gemini_api_key, settings.gemini_model)
 firestore_client = FirestoreClient(settings.firebase_project_id)
 emoji_gemini = (
@@ -88,7 +99,7 @@ async def _emoji_scheduler():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("🚀 TK proxy starting...")
+    logger.info("🚀 Caloriest API starting...")
     await db.connect()
     firestore_client.connect()
     scheduler_task = asyncio.create_task(_emoji_scheduler())
@@ -98,14 +109,15 @@ async def lifespan(app: FastAPI):
         await scheduler_task
     except asyncio.CancelledError:
         pass
-    await tk.close()
+    await zakaz.close()
+    await silpo.close()
     await db.close()
-    logger.info("👋 TK proxy stopped")
+    logger.info("👋 Caloriest API stopped")
 
 
 app = FastAPI(
-    title="TK Food Proxy",
-    version="1.0.0",
+    title="Caloriest API",
+    version="2.0.0",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -131,7 +143,7 @@ async def openapi_schema(token: Optional[str] = Query(None)):
 async def swagger_docs(token: Optional[str] = Query(None)):
     if not _check_admin(token):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
-    return get_swagger_ui_html(openapi_url=f"/openapi.json?token={token}", title="TK Food Proxy")
+    return get_swagger_ui_html(openapi_url=f"/openapi.json?token={token}", title="Caloriest API")
 
 
 def _num(v) -> Optional[float]:
@@ -150,24 +162,53 @@ def _coerce_is_liquid(is_liquid, unit):
     return is_liquid
 
 
-def _search_item(e: dict) -> dict:
+def _unit_for(is_liquid) -> Optional[str]:
+    if is_liquid is True:
+        return "ml"
+    if is_liquid is False:
+        return "g"
+    return None
+
+
+def _search_item(u: dict) -> dict:
     return {
-        "id": e.get("id"),
-        "slug": e.get("url"),
-        "name": strip_brand_from_name(e.get("title"), e.get("brandName")),
-        "brand": e.get("brandName"),
-        "kcal100": _num(e.get("value")),
-        "unit": e.get("unit"),
-        "isLiquid": _coerce_is_liquid(e.get("isLiquid"), e.get("unit")),
-        "hasImage": e.get("hasImage"),
+        "slug": u["slug"],
+        "name": u["name"],
+        "brand": u["brand"],
+        "kcal100": u["kcal100"],
+        "isLiquid": u["isLiquid"],
+        "unit": _unit_for(u["isLiquid"]),
+        "source": u["source"],
+        "hasImage": None,
     }
 
 
-def _product_payload(row: dict, cached: bool, found: bool = True, barcode: Optional[str] = None) -> dict:
+def _to_row(u: dict) -> dict:
+    liq = u["isLiquid"]
+    p = u["per100g"]
     return {
+        "slug": u["slug"],
+        "name": u["name"],
+        "brand": u["brand"],
+        "kcal": p.get("kcal"),
+        "protein": p.get("protein"),
+        "fat": p.get("fat"),
+        "carbs": p.get("carbs"),
+        "barcode": u.get("barcode"),
+        "is_liquid": liq,
+        "unit": _unit_for(liq),
+        "source": u["source"],
+        "default_serving_g": u.get("weight"),
+        "serving_name": None,
+        "emoji": None,
+    }
+
+
+def _payload(row: dict, cached: bool, found: bool = True, barcode: Optional[str] = None, query: Optional[str] = None) -> dict:
+    out = {
         "found": found,
         "cached": cached,
-        "source": "tk",
+        "source": row.get("source") or "unknown",
         "barcode": barcode if barcode is not None else row.get("barcode"),
         "slug": row.get("slug"),
         "name": strip_brand_from_name(row.get("name"), row.get("brand")),
@@ -184,42 +225,29 @@ def _product_payload(row: dict, cached: bool, found: bool = True, barcode: Optio
             "carbs": row.get("carbs"),
         },
     }
+    if query is not None:
+        out["query"] = query
+    return out
 
 
-async def _liquid_meta(slug: str, query: Optional[str]) -> tuple:
-    q = (query or slug.replace("-", " ")).strip()
-    try:
-        arr = await tk.autocomplete(q)
-        item = next((e for e in arr if e.get("url") == slug), None)
-        if item:
-            return item.get("isLiquid"), item.get("unit")
-    except Exception as e:
-        logger.warning(f"⚠️ liquid_meta '{slug}' error: {e}")
-    return None, None
+def _slug_for(mapped: dict) -> str:
+    return f"zakaz:{mapped['ean']}" if mapped["provenance"] == "zakaz" else f"silpo:{mapped['id']}"
 
 
-def _gemini_payload(row: dict, query: str, cached: bool) -> dict:
-    return {
-        "found": True,
-        "cached": cached,
-        "source": "gemini",
-        "query": query,
-        "barcode": row.get("barcode"),
-        "slug": row.get("slug"),
-        "name": row.get("name"),
-        "brand": row.get("brand"),
-        "isLiquid": _coerce_is_liquid(row.get("is_liquid"), row.get("unit")),
-        "unit": row.get("unit"),
-        "defaultServingG": row.get("default_serving_g"),
-        "servingName": row.get("serving_name"),
-        "emoji": row.get("emoji"),
-        "per100g": {
-            "kcal": row.get("kcal"),
-            "protein": row.get("protein"),
-            "fat": row.get("fat"),
-            "carbs": row.get("carbs"),
-        },
-    }
+async def _cache_mapped(mapped: dict) -> dict:
+    liq = mapped.get("isLiquid")
+    p = mapped["per100g"]
+    return await db.upsert_product(
+        _slug_for(mapped),
+        strip_brand_from_name(mapped.get("name"), mapped.get("brand")),
+        mapped.get("brand"),
+        p.get("kcal"), p.get("protein"), p.get("fat"), p.get("carbs"),
+        barcode=mapped.get("ean"),
+        is_liquid=liq,
+        unit=_unit_for(liq),
+        source=mapped["provenance"],
+        default_serving_g=mapped.get("weight"),
+    )
 
 
 @app.get("/healthz")
@@ -233,13 +261,29 @@ async def healthz():
 
 @app.get("/v1/status")
 async def status():
-    return {"service": "tk-food-proxy", "db": await db.count()}
+    return {"service": "caloriest-api", "db": await db.count()}
 
 
 @app.get("/v1/search", dependencies=[Depends(require_auth)])
 async def search(q: str = Query(..., min_length=1), page: int = 0):
-    arr = await tk.autocomplete(q.strip(), page=page)
-    items = [_search_item(e) for e in arr if e.get("url")]
+    query = q.strip()
+    if page and page > 0:
+        zres = await zakaz.search(query, settings.zakaz_search_limit, page=page)
+        merged = merge_results(zres, [])
+    else:
+        zres, slist = await asyncio.gather(
+            zakaz.search(query, settings.zakaz_search_limit),
+            silpo.search(query, settings.silpo_search_limit),
+        )
+        senr = await silpo.enrich(slist, settings.silpo_enrich_top_k)
+        merged = merge_results(zres, senr)
+
+    try:
+        await db.upsert_products_bulk([_to_row(u) for u in merged])
+    except Exception as e:
+        logger.warning(f"⚠️ search cache upsert error: {e}")
+
+    items = [_search_item(u) for u in merged]
     return {"query": q, "page": page, "count": len(items), "items": items}
 
 
@@ -247,73 +291,67 @@ async def search(q: str = Query(..., min_length=1), page: int = 0):
 async def product(slug: str, name: Optional[str] = None, brand: Optional[str] = None):
     row = await db.get_product(slug)
     if row:
-        if row.get("is_liquid") is None:
-            is_liquid, unit = await _liquid_meta(slug, name or row.get("name"))
-            if is_liquid is not None or unit is not None:
-                row = await db.upsert_product(
-                    slug, row.get("name"), row.get("brand"),
-                    row.get("kcal"), row.get("protein"), row.get("fat"), row.get("carbs"),
-                    barcode=row.get("barcode"), is_liquid=is_liquid, unit=unit,
-                )
-        return _product_payload(row, cached=True)
+        return _payload(row, cached=True)
 
-    detail = await tk.fetch_detail(slug)
-    if not detail or detail.get("kcal") is None:
-        return JSONResponse({"found": False, "slug": slug, "reason": "no_macros"}, status_code=404)
+    if slug.startswith("zakaz:"):
+        ean = slug.split(":", 1)[1]
+        mapped = await zakaz.barcode(ean)
+        if not mapped:
+            return JSONResponse({"found": False, "slug": slug, "reason": "not_found"}, status_code=404)
+        row = await _cache_mapped(mapped)
+        return _payload(row, cached=False)
 
-    is_liquid, unit = await _liquid_meta(slug, name or detail.get("name"))
-    row = await db.upsert_product(
-        slug, name or detail.get("name"), brand,
-        detail.get("kcal"), detail.get("protein"), detail.get("fat"), detail.get("carbs"),
-        is_liquid=is_liquid, unit=unit,
-    )
-    return _product_payload(row, cached=False)
+    if slug.startswith("silpo:"):
+        pid = slug.split(":", 1)[1]
+        det = await silpo.detail(pid)
+        if not det or not det["hasNutrition"]:
+            return JSONResponse({"found": False, "slug": slug, "reason": "no_macros"}, status_code=404)
+        row = await _cache_mapped(det)
+        return _payload(row, cached=False)
+
+    return JSONResponse({"found": False, "slug": slug, "reason": "unknown_slug"}, status_code=404)
 
 
 @app.get("/v1/barcode/{ean}", dependencies=[Depends(require_auth)])
 async def barcode(ean: str):
     row = await db.get_by_barcode(ean)
     if row:
-        if row.get("is_liquid") is None:
-            is_liquid, unit = await _liquid_meta(row.get("slug"), row.get("name"))
-            if is_liquid is not None or unit is not None:
-                row = await db.upsert_product(
-                    row.get("slug"), row.get("name"), row.get("brand"),
-                    row.get("kcal"), row.get("protein"), row.get("fat"), row.get("carbs"),
-                    barcode=ean, is_liquid=is_liquid, unit=unit,
-                )
-        return _product_payload(row, cached=True, barcode=ean)
+        return _payload(row, cached=True, barcode=ean)
 
-    arr = await tk.autocomplete(ean)
-    top = next((e for e in arr if e.get("url")), None)
-    if not top:
-        return JSONResponse({"found": False, "barcode": ean}, status_code=404)
+    mapped = await zakaz.barcode(ean)
+    if mapped:
+        row = await _cache_mapped(mapped)
+        return _payload(row, cached=False, barcode=ean)
 
-    slug = top["url"]
-    name = top.get("title")
-    brand = top.get("brandName")
-    is_liquid = top.get("isLiquid")
-    unit = top.get("unit")
+    if gemini.enabled:
+        try:
+            data = await gemini.lookup_barcode(ean)
+        except Exception as e:
+            logger.warning(f"⚠️ gemini barcode '{ean}' error: {e}")
+            data = None
+        if data and data.get("found") and _num(data.get("calories")) is not None:
+            is_liquid = bool(data.get("is_liquid"))
+            slug = make_slug(data.get("brand"), data.get("product_name"))
+            row = await db.upsert_product(
+                slug,
+                data.get("product_name"),
+                data.get("brand"),
+                _num(data.get("calories")),
+                _num(data.get("protein")),
+                _num(data.get("fat")),
+                _num(data.get("carbs")),
+                barcode=ean,
+                is_liquid=is_liquid,
+                unit="ml" if is_liquid else "g",
+                source="gemini",
+                default_serving_g=_num(data.get("serving_g")),
+                serving_name=data.get("serving_name"),
+                emoji=data.get("emoji"),
+            )
+            logger.info(f"🤖 barcode {ean} resolved via gemini fallback")
+            return _payload(row, cached=False, barcode=ean)
 
-    row = await db.get_product(slug)
-    if row:
-        row = await db.upsert_product(
-            slug, name, brand, row.get("kcal"), row.get("protein"),
-            row.get("fat"), row.get("carbs"), barcode=ean,
-            is_liquid=is_liquid, unit=unit,
-        )
-        return _product_payload(row, cached=True, barcode=ean)
-
-    detail = await tk.fetch_detail(slug)
-    if not detail or detail.get("kcal") is None:
-        return JSONResponse({"found": False, "barcode": ean, "slug": slug, "reason": "no_macros"}, status_code=404)
-
-    row = await db.upsert_product(
-        slug, name or detail.get("name"), brand,
-        detail.get("kcal"), detail.get("protein"), detail.get("fat"), detail.get("carbs"),
-        barcode=ean, is_liquid=is_liquid, unit=unit,
-    )
-    return _product_payload(row, cached=False, barcode=ean)
+    return JSONResponse({"found": False, "barcode": ean}, status_code=404)
 
 
 @app.get("/v1/ai", dependencies=[Depends(require_auth)])
@@ -329,7 +367,7 @@ async def ai_lookup(q: str = Query(..., min_length=1)):
     if alias and alias["found"] and alias["slug"]:
         row = await db.get_product(alias["slug"])
         if row:
-            return _gemini_payload(row, q, cached=True)
+            return _payload(row, cached=True, query=q)
 
     try:
         data = await gemini.lookup(q)
@@ -354,6 +392,7 @@ async def ai_lookup(q: str = Query(..., min_length=1)):
         _num(data.get("protein")),
         _num(data.get("fat")),
         _num(data.get("carbs")),
+        barcode=data.get("barcode"),
         is_liquid=is_liquid,
         unit="ml" if is_liquid else "g",
         source="gemini",
@@ -362,7 +401,7 @@ async def ai_lookup(q: str = Query(..., min_length=1)):
         emoji=data.get("emoji"),
     )
     await db.set_query_alias(qn, slug, found=True)
-    return _gemini_payload(row, q, cached=False)
+    return _payload(row, cached=False, query=q)
 
 
 def _check_admin(token: Optional[str]) -> bool:
