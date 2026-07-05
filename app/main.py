@@ -198,7 +198,7 @@ def _to_row(u: dict) -> dict:
         "is_liquid": liq,
         "unit": _unit_for(liq),
         "source": u["source"],
-        "default_serving_g": u.get("weight"),
+        "default_serving_g": None,
         "serving_name": None,
         "emoji": None,
     }
@@ -246,7 +246,6 @@ async def _cache_mapped(mapped: dict) -> dict:
         is_liquid=liq,
         unit=_unit_for(liq),
         source=mapped["provenance"],
-        default_serving_g=mapped.get("weight"),
     )
 
 
