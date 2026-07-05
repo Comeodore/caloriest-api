@@ -21,7 +21,7 @@ from app.gemini import GeminiClient, make_slug
 from app.merge import merge_results
 from app.silpo import SilpoClient
 from app.text import strip_brand_from_name
-from app.zakaz import ZakazClient
+from app.zakaz import ZakazClient, gtin14
 
 SHARE_TTL_DAYS = 30
 MAX_SHARE_DISHES = 15
@@ -313,6 +313,7 @@ async def product(slug: str, name: Optional[str] = None, brand: Optional[str] = 
 
 @app.get("/v1/barcode/{ean}", dependencies=[Depends(require_auth)])
 async def barcode(ean: str):
+    ean = gtin14(ean)
     row = await db.get_by_barcode(ean)
     if row:
         return _payload(row, cached=True, barcode=ean)

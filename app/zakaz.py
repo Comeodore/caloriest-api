@@ -13,6 +13,11 @@ _NUM = re.compile(r"[-+]?\d+(?:[.,]\d+)?")
 _LIQUID_UNIT = re.compile(r"\b(мл|ml|л|l)\b", re.IGNORECASE)
 
 
+def gtin14(code) -> str:
+    c = (code or "").strip()
+    return c.zfill(14) if c.isdigit() and len(c) <= 14 else c
+
+
 def _num(v) -> Optional[float]:
     if v is None:
         return None
@@ -121,10 +126,11 @@ class ZakazClient:
             return None
 
     async def barcode(self, ean: str) -> Optional[dict]:
+        code = gtin14(ean)
         for store_id in self._barcode_stores:
-            mapped = await self._product_in_store(store_id, ean)
+            mapped = await self._product_in_store(store_id, code)
             if mapped and mapped["hasNutrition"]:
-                logger.info(f"🔎 zakaz barcode {ean} found in store {store_id}")
+                logger.info(f"🔎 zakaz barcode {code} found in store {store_id}")
                 return mapped
-        logger.info(f"🔎 zakaz barcode {ean} not found (checked {len(self._barcode_stores)} stores)")
+        logger.info(f"🔎 zakaz barcode {code} not found (checked {len(self._barcode_stores)} stores)")
         return None
