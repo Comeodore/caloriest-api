@@ -4,16 +4,13 @@ set -euo pipefail
 HOST="${HOST:-root@YOUR_HOST}"
 SSH_PORT="${SSH_PORT:-22}"
 REMOTE_DIR="${REMOTE_DIR:-/root/caloriest-api}"
-OLD_DIR="${OLD_DIR:-/root/TKProxy}"
 IMAGE="${IMAGE:-caloriest-api}"
 CONTAINER="${CONTAINER:-caloriest-api}"
 
 ssh_do() { ssh -p "$SSH_PORT" "$HOST" "$@"; }
 
-echo "==> ensure remote dir + migrate secrets (.env, firebase-adc.json) from $OLD_DIR once"
+echo "==> ensure remote dir (.env + firebase-adc.json live there, not in vcs)"
 ssh_do "mkdir -p $REMOTE_DIR"
-ssh_do "[ -f $REMOTE_DIR/.env ]              || cp $OLD_DIR/.env              $REMOTE_DIR/.env"
-ssh_do "[ -f $REMOTE_DIR/firebase-adc.json ] || cp $OLD_DIR/firebase-adc.json $REMOTE_DIR/firebase-adc.json"
 
 echo "==> rsync code -> $REMOTE_DIR (secrets & vcs excluded)"
 rsync -az --delete -e "ssh -p $SSH_PORT" \
@@ -42,4 +39,3 @@ echo "==> health check"
 sleep 4
 ssh_do "curl -fsS http://localhost:$HOSTPORT/healthz && echo"
 echo "==> deployed. Rollback: docker tag $IMAGE:prev $IMAGE:latest && re-run recreate."
-echo "==> old dir $OLD_DIR left intact — remove manually once verified."

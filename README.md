@@ -36,9 +36,9 @@ on conflict (it carries the EAN); Silpo-unique items (own brands) are kept.
 
     ./deploy.sh          # rsync + docker build + recreate container 'caloriest-api'
 
-Renames the old `tk-proxy` container / `/root/TKProxy` dir to `caloriest-api` on first
-run, migrates `.env`, and preserves the published host port. Old dir is left intact —
-remove it manually once verified.
+Deploys to `/root/caloriest-api` on the mini-PC (`.env` + `firebase-adc.json` live there,
+excluded from rsync + git), tags the previous image `:prev` for rollback, and preserves
+the published host port (`9995→9999`). Rollback: `docker tag caloriest-api:prev caloriest-api:latest` then re-run.
 
 ## Config (`.env`)
 
