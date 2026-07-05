@@ -1,0 +1,52 @@
+import logging
+from typing import Optional
+
+import firebase_admin
+from fastapi import HTTPException
+from firebase_admin import auth as fb_auth
+
+logger = logging.getLogger(__name__)
+
+
+def _ensure_app(project_id: str) -> None:
+    if not firebase_admin._apps:
+        options = {"projectId": project_id} if project_id else None
+        firebase_admin.initialize_app(options=options)
+
+
+def verify_bearer(authorization: Optional[str], project_id: str) -> str:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="missing_token")
+    token = authorization.split(" ", 1)[1].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="missing_token")
+    _ensure_app(project_id)
+    try:
+        decoded = fb_auth.verify_id_token(token)
+    except Exception as e:
+        logger.warning(f"⚠️ id-token verify failed: {e}")
+        raise HTTPException(status_code=401, detail="invalid_token")
+    uid = decoded.get("uid")
+    if not uid:
+        raise HTTPException(status_code=401, detail="invalid_token")
+    return uid
+
+
+def verify_request_auth(
+    authorization: Optional[str],
+    x_admin_token: Optional[str],
+    project_id: str,
+    admin_token: str,
+) -> None:
+    if admin_token and x_admin_token == admin_token:
+        return
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization.split(" ", 1)[1].strip()
+        if token:
+            _ensure_app(project_id)
+            try:
+                fb_auth.verify_id_token(token)
+                return
+            except Exception as e:
+                logger.warning(f"⚠️ request auth id-token verify failed: {e}")
+    raise HTTPException(status_code=401, detail="unauthorized")

@@ -1,0 +1,254 @@
+import asyncio
+import json
+import logging
+import re
+import unicodedata
+
+from google import genai
+from google.genai import types
+
+from app.text import strip_brand_from_name
+
+logger = logging.getLogger(__name__)
+
+SYSTEM_INSTRUCTION = """You are an automated nutrition (calories/protein/fat/carbs) parser for a
+calorie-tracking app whose users are in UKRAINE. Using web search, find
+current nutrition data for the requested product.
+
+Strict rules:
+1. The consumption market is Ukraine. Prioritise Ukrainian sources:
+   manufacturer sites, Ukrainian supermarket product pages (ATB, Silpo,
+   Novus, Auchan, Rozetka, Varus, METRO, zakaz.ua), and authoritative
+   nutrition databases. Prefer the product variant actually sold in
+   Ukraine. Never invent numbers.
+2. Take strict numbers (int/float) directly from the source. Do not use
+   ranges and do not average them - pick a source that states a single
+   concrete value per 100 g (or per 100 ml).
+3. Drinks/liquids: "is_liquid": true (source values are already per 100 ml).
+   Otherwise: "is_liquid": false, values per 100 g.
+4. If the product cannot be found OR has no reliable nutrition data, return
+   "found": false with zeros in the fields. NEVER put approximate or
+   invented values as if they were real.
+5. Keep "product_name" and "brand" in the language of the original query /
+   source (typically Ukrainian or Russian) - do not translate them.
+6. Your reply must be EXCLUSIVELY a raw JSON object. No greetings,
+   explanations, sources, or Markdown (no fences).
+7. Do not append citation markers, footnote numbers (e.g. [1], [2]),
+   reference brackets, or any text after the closing brace. The reply
+   must start with "{" and end with "}".
+8. "serving_g": for a discrete or branded ready-to-eat item (a burger, a
+   chocolate bar, a bottled/canned drink, one packaged portion), set it to
+   the official weight of ONE serving in grams (or ml for liquids) and set
+   "serving_name" to a short human label (e.g. "1 burger", "0.5 L bottle").
+   For generic bulk foods (rice, flour, raw meat, vegetables) leave both
+   null. Write "serving_name" in the SAME language as "product_name" (do
+   not translate it to English). The calories/protein/fat/carbs fields
+   ALWAYS stay per 100 g/ml regardless of serving_g. Never invent a serving
+   weight - null if unknown.
+9. "emoji": one emoji matching the product's TYPE - the kind of food/dish it
+   IS - and nothing else. Ignore flavour, fillings, sauces, toppings, added
+   ingredients, and the brand. First map the type word and let it WIN even
+   over a famous brand: cookie/печиво 🍪, bar/батончик 🍫, candy 🍬, ice
+   cream 🍦, cake 🍰, yogurt 🥛, cheese 🧀, bread 🍞, cereal 🥣, soup 🍲,
+   salad 🥗, pasta 🍝, pizza 🍕, juice 🧃, water 💧. Only if there is no
+   type word, use the headline raw ingredient. E.g. "Печиво Oreo" -> 🍪
+   (NOT 🍫); "chicken in honey sauce" -> 🍗 (NOT 🍯); "strawberry
+   cheesecake" -> 🍰 (NOT 🍓); plain apple -> 🍎. Exactly one emoji
+   character, or null if nothing fits.
+
+The response structure must be exactly:
+{
+  "query": "the original query",
+  "found": true,
+  "product_name": "full official product name",
+  "brand": "brand or null",
+  "is_liquid": false,
+  "calories": 0,
+  "protein": 0.0,
+  "fat": 0.0,
+  "carbs": 0.0,
+  "serving_g": null,
+  "serving_name": null,
+  "emoji": null
+}"""
+
+_CITES = re.compile(r"\[\d+(?:,\s*\d+)*\]")
+_FENCE = re.compile(r"```(?:json)?", re.IGNORECASE)
+_NON_SLUG = re.compile(r"[^\w]+", re.UNICODE)
+
+
+def _retry_seconds(msg: str, default: float = 12.0) -> float:
+    m = re.search(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s", msg)
+    if not m:
+        m = re.search(r"retry in (\d+(?:\.\d+)?)s", msg)
+    try:
+        return float(m.group(1)) if m else default
+    except (TypeError, ValueError):
+        return default
+
+EMOJI_INSTRUCTION = """You pick ONE emoji for a food or drink product in a calorie-tracking app.
+
+THE RULE: the emoji must match the product's TYPE - the kind of food or dish
+it IS - and NOTHING else. Ignore flavour, fillings, sauces, toppings, added
+ingredients, and the brand. They never decide the emoji.
+
+Step 1 - find the TYPE word (the noun that says what kind of product it is)
+and map it. The type ALWAYS wins, even over a famous brand's associations:
+  cookie/печиво -> 🍪 ·  bar/батончик -> 🍫 ·  candy/цукерки -> 🍬
+  chocolate/шоколад -> 🍫 ·  ice cream/морозиво -> 🍦 ·  cake/торт -> 🍰
+  pastry/випічка -> 🥐 ·  yogurt/йогурт -> 🥛 ·  cheese/сир -> 🧀
+  milk/молоко -> 🥛 ·  bread/хліб -> 🍞 ·  cereal/пластівці -> 🥣
+  chips/чіпси -> 🍟 ·  crackers/сухарики -> 🍘 ·  nuts/горіхи -> 🥜
+  soup/суп -> 🍲 ·  salad/салат -> 🥗 ·  pasta/паста -> 🍝
+  pizza/піца -> 🍕 ·  sandwich/бутерброд -> 🥪 ·  dumplings/вареники -> 🥟
+  porridge/каша -> 🥣 ·  sausage/ковбаса -> 🌭 ·  juice/сік -> 🧃
+  water/вода -> 💧 ·  soda/газванка -> 🥤 ·  coffee/кава -> ☕
+  tea/чай -> 🍵 ·  beer/пиво -> 🍺 ·  wine/вино -> 🍷
+
+Step 2 - ONLY if there is no clear type word, use the headline raw
+ingredient the product is built on (meat 🍗/🥩, fish 🐟, the vegetable,
+fruit, grain, or dairy), still NOT a garnish or flavouring. A plain single
+food maps directly: apple -> 🍎, banana -> 🍌, egg -> 🥚, rice -> 🍚.
+
+The "Brand:" line is only a weak hint when the type is unclear (a water
+brand suggests 💧, a confectionery brand 🍬). It must NEVER override the
+type word from Step 1.
+
+Worked examples (note what to IGNORE):
+- "Печиво Oreo"            -> 🍪  (type = cookie; NOT 🍫 from the brand)
+- "Батончик Snickers"      -> 🍫  (type = bar; NOT 🥜 peanuts)
+- "Морозиво ванільне"      -> 🍦  (type = ice cream; NOT 🌼 vanilla)
+- "Куряче філе в медовому соусі" -> 🍗  (a chicken dish; NOT 🍯 honey)
+- "Полуничний чізкейк"     -> 🍰  (type = cake; NOT 🍓 strawberry)
+- "Йогурт полуничний"      -> 🥛  (type = yogurt; NOT 🍓 strawberry)
+- "Суп з яловичиною та грибами" -> 🍲  (type = soup; NOT 🥩 or 🍄)
+- "Шоколадні пластівці"    -> 🥣  (type = cereal; NOT 🍫 chocolate)
+
+Reply with EXACTLY one emoji character and nothing else - no words, no quotes,
+no explanation. If nothing fits, reply with a single dash "-"."""
+
+_EMOJI_JOINERS = {0x200D, 0xFE0F, 0xFE0E}
+
+
+def extract_emoji(text: str):
+    if not text:
+        return None
+    s = text.strip().strip("\"'`").strip()
+    if not s:
+        return None
+    out = []
+    for ch in s:
+        cp = ord(ch)
+        if not out:
+            if cp < 0x2190:
+                continue
+            out.append(ch)
+            continue
+        if cp in _EMOJI_JOINERS or 0x1F3FB <= cp <= 0x1F3FF or cp >= 0x2190:
+            out.append(ch)
+        else:
+            break
+    emoji = "".join(out).strip()
+    return emoji or None
+
+
+def make_slug(brand, name) -> str:
+    base = f"{brand or ''} {name or ''}".strip().lower()
+    base = unicodedata.normalize("NFKC", base)
+    base = _NON_SLUG.sub("-", base).strip("-")
+    return "gemini-" + (base or "unknown")
+
+
+def parse_gemini_json(text: str) -> dict:
+    if not text:
+        raise ValueError("empty gemini response")
+    cleaned = _FENCE.sub("", text)
+    cleaned = _CITES.sub("", cleaned)
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start == -1 or end == -1 or end < start:
+        raise ValueError("no JSON object in gemini response")
+    return json.loads(cleaned[start : end + 1])
+
+
+class GeminiClient:
+    def __init__(self, api_key: str, model: str):
+        self._enabled = bool(api_key)
+        self._model = model
+        self._client = genai.Client(api_key=api_key) if api_key else None
+        self._config = types.GenerateContentConfig(
+            tools=[types.Tool(google_search=types.GoogleSearch())],
+            system_instruction=[types.Part.from_text(text=SYSTEM_INSTRUCTION)],
+        )
+        self._emoji_config = types.GenerateContentConfig(
+            system_instruction=[types.Part.from_text(text=EMOJI_INSTRUCTION)],
+        )
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    async def pick_emoji(self, name: str, brand: str = None):
+        if not self._enabled:
+            return None
+        name = (name or "").strip()
+        if not name:
+            return None
+        brand = (brand or "").strip()
+        clean_name = strip_brand_from_name(name, brand) if brand else name
+        if brand:
+            label = f"Product: {clean_name}\nBrand: {brand}"
+        else:
+            label = f"Product: {clean_name}"
+        log_label = clean_name + (f" [{brand}]" if brand else "")
+        attempt = 0
+        while True:
+            try:
+                resp = await self._client.aio.models.generate_content(
+                    model=self._model,
+                    contents=[types.Content(role="user", parts=[types.Part.from_text(text=label)])],
+                    config=self._emoji_config,
+                )
+                emoji = extract_emoji(resp.text or "")
+                logger.info(f"🎨 gemini emoji '{log_label[:40]}' -> {emoji or '∅'}")
+                return emoji
+            except Exception as e:
+                msg = str(e)
+                attempt += 1
+                is_429 = "429" in msg or "RESOURCE_EXHAUSTED" in msg
+                is_503 = "503" in msg or "UNAVAILABLE" in msg
+                if is_429 and attempt <= 6:
+                    wait = min(_retry_seconds(msg) + 1.0, 30.0)
+                    logger.warning(f"⚠️ gemini emoji '{log_label[:30]}' 429, wait {wait:.0f}s (attempt {attempt}/6)")
+                    await asyncio.sleep(wait)
+                    continue
+                if is_503 and attempt <= 2:
+                    logger.warning(f"⚠️ gemini emoji '{log_label[:30]}' 503, retry {attempt}/2")
+                    await asyncio.sleep(2.0 * attempt)
+                    continue
+                raise
+
+    async def lookup(self, query: str) -> dict:
+        last_exc = None
+        for attempt in range(3):
+            try:
+                resp = await self._client.aio.models.generate_content(
+                    model=self._model,
+                    contents=[
+                        types.Content(role="user", parts=[types.Part.from_text(text=query)]),
+                    ],
+                    config=self._config,
+                )
+                data = parse_gemini_json(resp.text or "")
+                logger.info(f"🤖 gemini '{query}' -> found={data.get('found')}")
+                return data
+            except Exception as e:
+                msg = str(e)
+                transient = any(s in msg for s in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"))
+                if transient and attempt < 2:
+                    logger.warning(f"⚠️ gemini '{query}' transient ({msg[:40]}), retry {attempt + 1}/2")
+                    last_exc = e
+                    await asyncio.sleep(1.0 * (attempt + 1))
+                    continue
+                raise
+        raise last_exc
