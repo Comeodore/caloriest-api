@@ -12,7 +12,7 @@ class Settings(BaseSettings):
 
     silpo_branch_id: str = "1ed43e73-051b-6842-a111-a5ad042eb496"
     silpo_search_limit: int = 12
-    silpo_enrich_top_k: int = 8
+    silpo_enrich_top_k: int = 12
     silpo_max_concurrent_detail: int = 5
 
     gemini_api_key: str = ""
