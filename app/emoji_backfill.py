@@ -15,6 +15,11 @@ def _has_emoji(v) -> bool:
     return isinstance(v, str) and bool(v.strip())
 
 
+def _has_image(d) -> bool:
+    v = d.get("imageURL")
+    return isinstance(v, str) and bool(v.strip())
+
+
 def _emoji_str(v) -> str:
     return v.strip() if isinstance(v, str) else ""
 
@@ -90,6 +95,7 @@ class EmojiBackfiller:
             "force": force,
             "delay": self._eff_delay,
             "scanned": 0,
+            "skipped_with_image": 0,
             "gemini_calls": 0,
             "errors": 0,
             "updated": {"foods": 0, "ingredients": 0, "dishes": 0, "dish_ingredients": 0, "diary": 0},
@@ -151,6 +157,9 @@ class EmojiBackfiller:
             existing = _emoji_str(d.get("emoji"))
             if not self._force and existing:
                 continue
+            if _has_image(d):
+                summary["skipped_with_image"] += 1
+                continue
             emoji = await self._pick(resolver, d.get("name"), d.get("brand"), summary)
             if not emoji or emoji == existing:
                 continue
@@ -186,6 +195,10 @@ class EmojiBackfiller:
                     continue
                 existing_ing = _emoji_str(ing.get("emoji"))
                 if not self._force and existing_ing:
+                    new_list.append(ing)
+                    continue
+                if _has_image(ing):
+                    summary["skipped_with_image"] += 1
                     new_list.append(ing)
                     continue
                 emoji = await self._pick(resolver, ing.get("name"), ing.get("brand"), summary)
