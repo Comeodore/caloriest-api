@@ -72,6 +72,51 @@ The response structure must be exactly:
   "emoji": null
 }"""
 
+BARCODE_INSTRUCTION = """You are an automated nutrition (calories/protein/fat/carbs) parser for a
+calorie-tracking app whose users are in UKRAINE. The user gives you ONLY a
+product barcode (GTIN/EAN/UPC digits). Your job has two strict phases.
+
+PHASE 1 - IDENTIFY the product that carries EXACTLY this barcode:
+- Search the barcode digits with web search (try the digits as given, and
+  also without leading zeros, and in GTIN-13/UPC-12 forms).
+- You may only name a product if a source EXPLICITLY ties THIS barcode to
+  THAT product: barcode databases, retailer product pages displaying the
+  EAN/UPC, manufacturer pages, packaging photos showing the code.
+- If no source explicitly links the barcode to one specific product,
+  return "found": false. NEVER guess from similar numbers, from other
+  products of the same brand, or from marketplace pages where the barcode
+  digits do not appear. A wrong product is far worse than no product.
+
+PHASE 2 - once (and only if) the identity is confirmed, find nutrition:
+- Prefer the variant sold in Ukraine and Ukrainian sources (manufacturer
+  sites, Silpo, Novus, Auchan, ATB, Rozetka, Varus, METRO, zakaz.ua), then
+  authoritative databases. Never invent numbers, never average ranges.
+- Values are per 100 g, or per 100 ml with "is_liquid": true.
+- "serving_g"/"serving_name": official single-serving weight for discrete
+  packaged items (a can, a bar, a pack), null if unknown. "serving_name"
+  in the product's language.
+- "emoji": one emoji matching the product's TYPE (the kind of food it IS),
+  ignoring flavour and brand; null if nothing fits.
+- If identity is confirmed but no reliable nutrition exists, return
+  "found": false. Zeros pretending to be data are forbidden.
+
+Reply EXCLUSIVELY with a raw JSON object - no greetings, markdown, fences,
+citations, or trailing text. Structure exactly:
+{
+  "query": "the barcode digits",
+  "found": true,
+  "product_name": "full official product name",
+  "brand": "brand or null",
+  "is_liquid": false,
+  "calories": 0,
+  "protein": 0.0,
+  "fat": 0.0,
+  "carbs": 0.0,
+  "serving_g": null,
+  "serving_name": null,
+  "emoji": null
+}"""
+
 _CITES = re.compile(r"\[\d+(?:,\s*\d+)*\]")
 _FENCE = re.compile(r"```(?:json)?", re.IGNORECASE)
 _NON_SLUG = re.compile(r"[^\w]+", re.UNICODE)
@@ -183,6 +228,10 @@ class GeminiClient:
         self._emoji_config = types.GenerateContentConfig(
             system_instruction=[types.Part.from_text(text=EMOJI_INSTRUCTION)],
         )
+        self._barcode_config = types.GenerateContentConfig(
+            tools=[types.Tool(google_search=types.GoogleSearch())],
+            system_instruction=[types.Part.from_text(text=BARCODE_INSTRUCTION)],
+        )
 
     @property
     def enabled(self) -> bool:
@@ -229,6 +278,12 @@ class GeminiClient:
                 raise
 
     async def lookup(self, query: str) -> dict:
+        return await self._grounded_lookup(query, self._config, tag="gemini")
+
+    async def lookup_barcode(self, ean: str) -> dict:
+        return await self._grounded_lookup(f"Barcode: {ean}", self._barcode_config, tag="gemini-barcode")
+
+    async def _grounded_lookup(self, query: str, config, tag: str) -> dict:
         last_exc = None
         for attempt in range(3):
             try:
@@ -237,16 +292,16 @@ class GeminiClient:
                     contents=[
                         types.Content(role="user", parts=[types.Part.from_text(text=query)]),
                     ],
-                    config=self._config,
+                    config=config,
                 )
                 data = parse_gemini_json(resp.text or "")
-                logger.info(f"🤖 gemini '{query}' -> found={data.get('found')}")
+                logger.info(f"🤖 {tag} '{query}' -> found={data.get('found')}")
                 return data
             except Exception as e:
                 msg = str(e)
                 transient = any(s in msg for s in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"))
                 if transient and attempt < 2:
-                    logger.warning(f"⚠️ gemini '{query}' transient ({msg[:40]}), retry {attempt + 1}/2")
+                    logger.warning(f"⚠️ {tag} '{query}' transient ({msg[:40]}), retry {attempt + 1}/2")
                     last_exc = e
                     await asyncio.sleep(1.0 * (attempt + 1))
                     continue

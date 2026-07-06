@@ -20,6 +20,7 @@ from app.firestore_client import FirestoreClient
 from app.gemini import GeminiClient, make_slug
 from app.images import MEDIA_TYPES, ImageStore
 from app.merge import merge_results
+from app.nutrition import macros_consistent
 from app.off import OpenFoodFactsClient
 from app.silpo import SilpoClient
 from app.text import strip_brand_from_name
@@ -257,6 +258,105 @@ def _payload_from_mapped(mapped: dict, barcode: Optional[str] = None) -> dict:
     }
 
 
+def _mapped_consistent(mapped: dict, label: str) -> bool:
+    p = mapped["per100g"]
+    ok, expected = macros_consistent(p.get("kcal"), p.get("protein"), p.get("fat"), p.get("carbs"))
+    if not ok:
+        logger.warning(
+            f"⚠️ atwater gate: {label} '{mapped.get('name')}' kcal={p.get('kcal')} vs expected≈{expected} — inconsistent"
+        )
+    return ok
+
+
+async def _upsert_gemini_product(data: dict, barcode: Optional[str]) -> dict:
+    is_liquid = bool(data.get("is_liquid"))
+    slug = make_slug(data.get("brand"), data.get("product_name"))
+    return await db.upsert_product(
+        slug,
+        data.get("product_name"),
+        data.get("brand"),
+        _num(data.get("calories")),
+        _num(data.get("protein")),
+        _num(data.get("fat")),
+        _num(data.get("carbs")),
+        barcode=barcode if barcode is not None else data.get("barcode"),
+        is_liquid=is_liquid,
+        unit="ml" if is_liquid else "g",
+        source="gemini",
+        default_serving_g=_num(data.get("serving_g")),
+        serving_name=data.get("serving_name"),
+        emoji=data.get("emoji"),
+    )
+
+
+def _gemini_data_usable(data: dict, label: str) -> bool:
+    if not data.get("found") or _num(data.get("calories")) is None:
+        return False
+    ok, expected = macros_consistent(
+        _num(data.get("calories")), _num(data.get("protein")), _num(data.get("fat")), _num(data.get("carbs"))
+    )
+    if not ok:
+        logger.warning(
+            f"⚠️ atwater gate: {label} '{data.get('product_name')}' kcal={data.get('calories')} vs expected≈{expected} — rejected"
+        )
+    return ok
+
+
+async def _off_reresolve_via_gemini(mapped: dict, ean: str) -> Optional[dict]:
+    if not gemini.enabled:
+        return None
+    name = mapped.get("name") or ""
+    brand = mapped.get("brand") or ""
+    query = f"{brand} {name}".strip()
+    if not query:
+        return None
+    logger.info(f"🔁 OFF nutrition inconsistent for {ean}, re-resolving via gemini by name '{query}'")
+    try:
+        data = await gemini.lookup(query)
+    except Exception as e:
+        logger.warning(f"⚠️ gemini re-resolve '{query}' error: {e}")
+        return None
+    if not _gemini_data_usable(data, "gemini re-resolve"):
+        return None
+    if not data.get("product_name"):
+        data["product_name"] = name
+    if not data.get("brand") and brand:
+        data["brand"] = brand
+    return await _upsert_gemini_product(data, barcode=ean)
+
+
+def _alias_fresh(alias: dict) -> bool:
+    created = alias.get("created_at")
+    if created is None:
+        return False
+    return created > datetime.now(timezone.utc) - timedelta(days=settings.gemini_neg_cache_days)
+
+
+async def _gemini_barcode_lookup(ean: str) -> Optional[dict]:
+    alias_key = f"barcode:{ean}"
+    alias = await db.get_query_alias(alias_key)
+    if alias:
+        if alias["found"] and alias["slug"]:
+            row = await db.get_product(alias["slug"])
+            if row:
+                return row
+        elif not alias["found"] and _alias_fresh(alias):
+            return None
+    if not gemini.enabled:
+        return None
+    try:
+        data = await gemini.lookup_barcode(ean)
+    except Exception as e:
+        logger.warning(f"⚠️ gemini barcode {ean} error: {e}")
+        return None
+    if not _gemini_data_usable(data, "gemini barcode"):
+        await db.set_query_alias(alias_key, None, found=False)
+        return None
+    row = await _upsert_gemini_product(data, barcode=ean)
+    await db.set_query_alias(alias_key, row["slug"], found=True)
+    return row
+
+
 async def _persist_selected(mapped: dict, barcode: Optional[str] = None) -> None:
     liq = mapped.get("isLiquid")
     p = mapped["per100g"]
@@ -316,12 +416,19 @@ async def product(slug: str, name: Optional[str] = None, brand: Optional[str] = 
     if slug.startswith("zakaz:") or slug.startswith("off:"):
         ean = slug.split(":", 1)[1]
         mapped = await zakaz.barcode(ean)
-        if not mapped:
-            mapped = await off.barcode(ean)
-        if not mapped:
-            return JSONResponse({"found": False, "slug": slug, "reason": "not_found"}, status_code=404)
-        await _persist_selected(mapped)
-        return _payload_from_mapped(mapped)
+        if mapped:
+            _mapped_consistent(mapped, "zakaz")
+            await _persist_selected(mapped)
+            return _payload_from_mapped(mapped)
+        mapped = await off.barcode(ean)
+        if mapped:
+            if _mapped_consistent(mapped, "off"):
+                await _persist_selected(mapped)
+                return _payload_from_mapped(mapped)
+            row = await _off_reresolve_via_gemini(mapped, gtin14(ean))
+            if row:
+                return _payload(row, cached=False)
+        return JSONResponse({"found": False, "slug": slug, "reason": "not_found"}, status_code=404)
 
     if slug.startswith("silpo:"):
         pid = slug.split(":", 1)[1]
@@ -338,11 +445,22 @@ async def product(slug: str, name: Optional[str] = None, brand: Optional[str] = 
 async def barcode(ean: str):
     ean = gtin14(ean)
     mapped = await zakaz.barcode(ean)
-    if not mapped:
-        mapped = await off.barcode(ean)
     if mapped:
+        _mapped_consistent(mapped, "zakaz")
         await _persist_selected(mapped, barcode=ean)
         return _payload_from_mapped(mapped, barcode=ean)
+    mapped = await off.barcode(ean)
+    if mapped:
+        if _mapped_consistent(mapped, "off"):
+            await _persist_selected(mapped, barcode=ean)
+            return _payload_from_mapped(mapped, barcode=ean)
+        row = await _off_reresolve_via_gemini(mapped, ean)
+        if row:
+            return _payload(row, cached=False, barcode=ean)
+        return JSONResponse({"found": False, "barcode": ean, "reason": "inconsistent_macros"}, status_code=404)
+    row = await _gemini_barcode_lookup(ean)
+    if row:
+        return _payload(row, cached=False, barcode=ean)
     return JSONResponse({"found": False, "barcode": ean}, status_code=404)
 
 
@@ -371,7 +489,7 @@ async def ai_lookup(q: str = Query(..., min_length=1)):
         logger.warning(f"⚠️ gemini '{q}' error: {e}")
         return JSONResponse({"found": False, "query": q, "reason": "ai_error"}, status_code=502)
 
-    if not data.get("found") or _num(data.get("calories")) is None:
+    if not _gemini_data_usable(data, "gemini ai"):
         return JSONResponse({"found": False, "query": q, "reason": "no_macros"}, status_code=404)
 
     is_liquid = bool(data.get("is_liquid"))
