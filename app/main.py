@@ -18,6 +18,7 @@ from app.db import Database
 from app.emoji_backfill import EmojiBackfiller
 from app.firestore_client import FirestoreClient
 from app.gemini import GeminiClient, make_slug
+from app.image_backfill import ImageBackfiller
 from app.images import MEDIA_TYPES, ImageStore
 from app.merge import merge_results
 from app.nutrition import macros_consistent
@@ -68,6 +69,13 @@ emoji_gemini = (
     GeminiClient(settings.gemini_api_key, settings.backfill_gemini_model)
     if settings.backfill_gemini_model
     else gemini
+)
+image_backfiller = ImageBackfiller(
+    firestore_client,
+    zakaz,
+    silpo,
+    db,
+    public_base_url=settings.public_base_url,
 )
 backfiller = EmojiBackfiller(
     firestore_client,
@@ -550,6 +558,30 @@ async def force_emoji_backfill(
     background.add_task(backfiller.run, reason="forced", force=force, delay_override=(delay or None))
     logger.info(f"🎨 emoji backfill triggered via API (force={force}, delay={delay})")
     return {"status": "started", "force": force, "delay": delay or None}
+
+
+@app.post("/v1/backfill/images")
+async def force_image_backfill(background: BackgroundTasks, x_admin_token: Optional[str] = Header(None)):
+    if not _check_admin(x_admin_token):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    if image_backfiller.running:
+        return JSONResponse({"status": "already_running"}, status_code=409)
+    if not firestore_client.enabled:
+        return JSONResponse({"status": "firestore_unavailable"}, status_code=503)
+    background.add_task(image_backfiller.run, reason="forced")
+    logger.info("🖼️ image backfill triggered via API")
+    return {"status": "started"}
+
+
+@app.get("/v1/backfill/images/status")
+async def image_backfill_status(x_admin_token: Optional[str] = Header(None)):
+    if not _check_admin(x_admin_token):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    return {
+        "running": image_backfiller.running,
+        "firestore_enabled": firestore_client.enabled,
+        "last_summary": image_backfiller.last_summary,
+    }
 
 
 @app.get("/v1/backfill/emoji/status")
