@@ -15,7 +15,7 @@ ssh_do "mkdir -p $REMOTE_DIR"
 echo "==> rsync code -> $REMOTE_DIR (secrets & vcs excluded)"
 rsync -az --delete -e "ssh -p $SSH_PORT" \
   --exclude '.git' --exclude '.venv' --exclude '__pycache__' \
-  --exclude '.env' --exclude 'firebase-adc.json' \
+  --exclude '.env' --exclude 'firebase-adc.json' --exclude 'images' \
   ./ "$HOST:$REMOTE_DIR/"
 
 echo "==> detect current published host port (reuse it so routing is unchanged)"
@@ -32,6 +32,7 @@ ssh_do "docker rm -f $CONTAINER 2>/dev/null || true; \
   docker run -d --name $CONTAINER --restart unless-stopped \
     --env-file $REMOTE_DIR/.env \
     -v $REMOTE_DIR/firebase-adc.json:/app/firebase-adc.json:ro \
+    -v $REMOTE_DIR/images:/data/images \
     -p $HOSTPORT:9999 $IMAGE:latest && \
   docker ps --filter name=$CONTAINER --format '{{.Names}} {{.Status}} {{.Ports}}'"
 

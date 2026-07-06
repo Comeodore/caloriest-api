@@ -54,6 +54,13 @@ def _is_liquid(item: dict) -> Optional[bool]:
     return None
 
 
+def _image_url(item: dict) -> Optional[str]:
+    img = item.get("img") or {}
+    if not isinstance(img, dict):
+        return None
+    return img.get("s350x350") or img.get("s150x150") or img.get("s1350x1350")
+
+
 def _map_product(item: dict, store_id: str) -> Optional[dict]:
     per100 = _nutrition(item.get("nutrition_facts"))
     producer = item.get("producer") or {}
@@ -71,6 +78,7 @@ def _map_product(item: dict, store_id: str) -> Optional[dict]:
         "weight": _num(item.get("weight")),
         "country": (item.get("country") or None),
         "hasNutrition": per100["kcal"] is not None,
+        "imageURL": _image_url(item),
     }
 
 

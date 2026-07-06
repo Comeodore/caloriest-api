@@ -22,6 +22,7 @@ def _unify(item: dict) -> dict:
         "per100g": item["per100g"],
         "barcode": item.get("ean"),
         "weight": item.get("weight"),
+        "imageURL": item.get("imageURL"),
         "raw": item,
     }
 

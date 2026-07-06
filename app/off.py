@@ -7,7 +7,7 @@ logger = logging.getLogger(__name__)
 
 BASE_URL = "https://world.openfoodfacts.org"
 USER_AGENT = "Caloriest/1.0 (hello@caloriest.app)"
-FIELDS = "product_name,brands,nutriments,nutrition_data_per"
+FIELDS = "product_name,brands,nutriments,nutrition_data_per,image_front_url"
 
 
 def _num(v) -> Optional[float]:
@@ -68,4 +68,5 @@ class OpenFoodFactsClient:
             },
             "isLiquid": is_liquid,
             "hasNutrition": True,
+            "imageURL": (product.get("image_front_url") or "").strip() or None,
         }

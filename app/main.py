@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, Query
 from fastapi.openapi.docs import get_swagger_ui_html
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 from app.auth import verify_bearer, verify_request_auth
@@ -18,6 +18,7 @@ from app.db import Database
 from app.emoji_backfill import EmojiBackfiller
 from app.firestore_client import FirestoreClient
 from app.gemini import GeminiClient, make_slug
+from app.images import MEDIA_TYPES, ImageStore
 from app.merge import merge_results
 from app.off import OpenFoodFactsClient
 from app.silpo import SilpoClient
@@ -59,6 +60,7 @@ silpo = SilpoClient(
     max_concurrent_detail=settings.silpo_max_concurrent_detail,
 )
 off = OpenFoodFactsClient(settings.http_timeout_seconds)
+images = ImageStore(settings.image_cache_dir, settings.http_timeout_seconds)
 gemini = GeminiClient(settings.gemini_api_key, settings.gemini_model)
 firestore_client = FirestoreClient(settings.firebase_project_id)
 emoji_gemini = (
@@ -103,6 +105,7 @@ async def _emoji_scheduler():
 async def lifespan(app: FastAPI):
     logger.info("🚀 Caloriest API starting...")
     await db.connect()
+    images.prepare()
     firestore_client.connect()
     scheduler_task = asyncio.create_task(_emoji_scheduler())
     yield
@@ -114,6 +117,7 @@ async def lifespan(app: FastAPI):
     await zakaz.close()
     await silpo.close()
     await off.close()
+    await images.close()
     await db.close()
     logger.info("👋 Caloriest API stopped")
 
@@ -182,8 +186,14 @@ def _search_item(u: dict) -> dict:
         "isLiquid": u["isLiquid"],
         "unit": _unit_for(u["isLiquid"]),
         "source": u["source"],
-        "hasImage": None,
+        "imageURL": u.get("imageURL"),
     }
+
+
+def _proxy_image_url(slug: Optional[str], upstream: Optional[str]) -> Optional[str]:
+    if not slug or not upstream:
+        return None
+    return f"{settings.public_base_url}/v1/image/{slug}"
 
 
 def _payload(row: dict, cached: bool, found: bool = True, barcode: Optional[str] = None, query: Optional[str] = None) -> dict:
@@ -200,6 +210,7 @@ def _payload(row: dict, cached: bool, found: bool = True, barcode: Optional[str]
         "defaultServingG": row.get("default_serving_g"),
         "servingName": row.get("serving_name"),
         "emoji": row.get("emoji"),
+        "imageURL": _proxy_image_url(row.get("slug"), row.get("image_url")),
         "per100g": {
             "kcal": row.get("kcal"),
             "protein": row.get("protein"),
@@ -222,12 +233,13 @@ def _slug_for(mapped: dict) -> str:
 def _payload_from_mapped(mapped: dict, barcode: Optional[str] = None) -> dict:
     liq = mapped.get("isLiquid")
     p = mapped["per100g"]
+    slug = _slug_for(mapped)
     return {
         "found": True,
         "cached": False,
         "source": mapped["provenance"],
         "barcode": barcode if barcode is not None else mapped.get("ean"),
-        "slug": _slug_for(mapped),
+        "slug": slug,
         "name": strip_brand_from_name(mapped.get("name"), mapped.get("brand")),
         "brand": mapped.get("brand"),
         "isLiquid": _coerce_is_liquid(liq, _unit_for(liq)),
@@ -235,6 +247,7 @@ def _payload_from_mapped(mapped: dict, barcode: Optional[str] = None) -> dict:
         "defaultServingG": None,
         "servingName": None,
         "emoji": None,
+        "imageURL": _proxy_image_url(slug, mapped.get("imageURL")),
         "per100g": {
             "kcal": p.get("kcal"),
             "protein": p.get("protein"),
@@ -242,6 +255,28 @@ def _payload_from_mapped(mapped: dict, barcode: Optional[str] = None) -> dict:
             "carbs": p.get("carbs"),
         },
     }
+
+
+async def _persist_selected(mapped: dict, barcode: Optional[str] = None) -> None:
+    liq = mapped.get("isLiquid")
+    p = mapped["per100g"]
+    try:
+        await db.upsert_product(
+            _slug_for(mapped),
+            mapped.get("name"),
+            mapped.get("brand"),
+            p.get("kcal"),
+            p.get("protein"),
+            p.get("fat"),
+            p.get("carbs"),
+            barcode=barcode if barcode is not None else mapped.get("ean"),
+            is_liquid=liq,
+            unit=_unit_for(liq),
+            source=mapped["provenance"],
+            image_url=mapped.get("imageURL"),
+        )
+    except Exception as e:
+        logger.warning(f"⚠️ persist selected {_slug_for(mapped)} error: {e}")
 
 
 @app.get("/healthz")
@@ -285,6 +320,7 @@ async def product(slug: str, name: Optional[str] = None, brand: Optional[str] = 
             mapped = await off.barcode(ean)
         if not mapped:
             return JSONResponse({"found": False, "slug": slug, "reason": "not_found"}, status_code=404)
+        await _persist_selected(mapped)
         return _payload_from_mapped(mapped)
 
     if slug.startswith("silpo:"):
@@ -292,6 +328,7 @@ async def product(slug: str, name: Optional[str] = None, brand: Optional[str] = 
         det = await silpo.detail(pid)
         if not det or not det["hasNutrition"]:
             return JSONResponse({"found": False, "slug": slug, "reason": "no_macros"}, status_code=404)
+        await _persist_selected(det)
         return _payload_from_mapped(det)
 
     return JSONResponse({"found": False, "slug": slug, "reason": "unknown_slug"}, status_code=404)
@@ -304,6 +341,7 @@ async def barcode(ean: str):
     if not mapped:
         mapped = await off.barcode(ean)
     if mapped:
+        await _persist_selected(mapped, barcode=ean)
         return _payload_from_mapped(mapped, barcode=ean)
     return JSONResponse({"found": False, "barcode": ean}, status_code=404)
 
@@ -356,6 +394,22 @@ async def ai_lookup(q: str = Query(..., min_length=1)):
     )
     await db.set_query_alias(qn, slug, found=True)
     return _payload(row, cached=False, query=q)
+
+
+@app.get("/v1/image/{slug}")
+async def product_image(slug: str):
+    row = await db.get_product(slug)
+    upstream = (row or {}).get("image_url")
+    if not upstream:
+        return JSONResponse({"found": False}, status_code=404)
+    path = await images.get_or_fetch(slug, upstream)
+    if not path:
+        return JSONResponse({"found": False}, status_code=404)
+    return FileResponse(
+        path,
+        media_type=MEDIA_TYPES.get(path.suffix, "image/jpeg"),
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
 
 
 def _check_admin(token: Optional[str]) -> bool:

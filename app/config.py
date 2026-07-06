@@ -19,6 +19,9 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-2.5-flash"
     gemini_neg_cache_days: int = 1
 
+    public_base_url: str = "https://caloriest-api.comeodore.services"
+    image_cache_dir: str = "/data/images"
+
     admin_token: str = ""
     firebase_project_id: str = "caloriest-febf1"
     backfill_gemini_model: str = ""
