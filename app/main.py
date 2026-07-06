@@ -186,27 +186,6 @@ def _search_item(u: dict) -> dict:
     }
 
 
-def _to_row(u: dict) -> dict:
-    liq = u["isLiquid"]
-    p = u["per100g"]
-    return {
-        "slug": u["slug"],
-        "name": u["name"],
-        "brand": u["brand"],
-        "kcal": p.get("kcal"),
-        "protein": p.get("protein"),
-        "fat": p.get("fat"),
-        "carbs": p.get("carbs"),
-        "barcode": u.get("barcode"),
-        "is_liquid": liq,
-        "unit": _unit_for(liq),
-        "source": u["source"],
-        "default_serving_g": None,
-        "serving_name": None,
-        "emoji": None,
-    }
-
-
 def _payload(row: dict, cached: bool, found: bool = True, barcode: Optional[str] = None, query: Optional[str] = None) -> dict:
     out = {
         "found": found,
@@ -240,19 +219,29 @@ def _slug_for(mapped: dict) -> str:
     return f"{prov}:{mapped['ean']}"
 
 
-async def _cache_mapped(mapped: dict) -> dict:
+def _payload_from_mapped(mapped: dict, barcode: Optional[str] = None) -> dict:
     liq = mapped.get("isLiquid")
     p = mapped["per100g"]
-    return await db.upsert_product(
-        _slug_for(mapped),
-        strip_brand_from_name(mapped.get("name"), mapped.get("brand")),
-        mapped.get("brand"),
-        p.get("kcal"), p.get("protein"), p.get("fat"), p.get("carbs"),
-        barcode=mapped.get("ean"),
-        is_liquid=liq,
-        unit=_unit_for(liq),
-        source=mapped["provenance"],
-    )
+    return {
+        "found": True,
+        "cached": False,
+        "source": mapped["provenance"],
+        "barcode": barcode if barcode is not None else mapped.get("ean"),
+        "slug": _slug_for(mapped),
+        "name": strip_brand_from_name(mapped.get("name"), mapped.get("brand")),
+        "brand": mapped.get("brand"),
+        "isLiquid": _coerce_is_liquid(liq, _unit_for(liq)),
+        "unit": _unit_for(liq),
+        "defaultServingG": None,
+        "servingName": None,
+        "emoji": None,
+        "per100g": {
+            "kcal": p.get("kcal"),
+            "protein": p.get("protein"),
+            "fat": p.get("fat"),
+            "carbs": p.get("carbs"),
+        },
+    }
 
 
 @app.get("/healthz")
@@ -283,21 +272,12 @@ async def search(q: str = Query(..., min_length=1), page: int = 0):
         senr = await silpo.enrich(slist, settings.silpo_enrich_top_k)
         merged = merge_results(zres, senr)
 
-    try:
-        await db.upsert_products_bulk([_to_row(u) for u in merged])
-    except Exception as e:
-        logger.warning(f"⚠️ search cache upsert error: {e}")
-
     items = [_search_item(u) for u in merged]
     return {"query": q, "page": page, "count": len(items), "items": items}
 
 
 @app.get("/v1/product", dependencies=[Depends(require_auth)])
 async def product(slug: str, name: Optional[str] = None, brand: Optional[str] = None):
-    row = await db.get_product(slug)
-    if row:
-        return _payload(row, cached=True)
-
     if slug.startswith("zakaz:") or slug.startswith("off:"):
         ean = slug.split(":", 1)[1]
         mapped = await zakaz.barcode(ean)
@@ -305,16 +285,14 @@ async def product(slug: str, name: Optional[str] = None, brand: Optional[str] = 
             mapped = await off.barcode(ean)
         if not mapped:
             return JSONResponse({"found": False, "slug": slug, "reason": "not_found"}, status_code=404)
-        row = await _cache_mapped(mapped)
-        return _payload(row, cached=False)
+        return _payload_from_mapped(mapped)
 
     if slug.startswith("silpo:"):
         pid = slug.split(":", 1)[1]
         det = await silpo.detail(pid)
         if not det or not det["hasNutrition"]:
             return JSONResponse({"found": False, "slug": slug, "reason": "no_macros"}, status_code=404)
-        row = await _cache_mapped(det)
-        return _payload(row, cached=False)
+        return _payload_from_mapped(det)
 
     return JSONResponse({"found": False, "slug": slug, "reason": "unknown_slug"}, status_code=404)
 
@@ -322,17 +300,11 @@ async def product(slug: str, name: Optional[str] = None, brand: Optional[str] = 
 @app.get("/v1/barcode/{ean}", dependencies=[Depends(require_auth)])
 async def barcode(ean: str):
     ean = gtin14(ean)
-    row = await db.get_by_barcode(ean)
-    if row:
-        return _payload(row, cached=True, barcode=ean)
-
     mapped = await zakaz.barcode(ean)
     if not mapped:
         mapped = await off.barcode(ean)
     if mapped:
-        row = await _cache_mapped(mapped)
-        return _payload(row, cached=False, barcode=ean)
-
+        return _payload_from_mapped(mapped, barcode=ean)
     return JSONResponse({"found": False, "barcode": ean}, status_code=404)
 
 

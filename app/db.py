@@ -66,11 +66,6 @@ class Database:
             row = await conn.fetchrow("SELECT * FROM products WHERE slug = $1", slug)
             return dict(row) if row else None
 
-    async def get_by_barcode(self, barcode: str) -> Optional[dict]:
-        async with self._pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT * FROM products WHERE barcode = $1", barcode)
-            return dict(row) if row else None
-
     async def upsert_product(
         self,
         slug: str,
@@ -113,40 +108,6 @@ class Database:
                 slug, name, brand, kcal, protein, fat, carbs, barcode, is_liquid, unit, source, default_serving_g, serving_name, emoji,
             )
             return dict(row)
-
-    async def upsert_products_bulk(self, rows: list) -> None:
-        if not rows:
-            return
-        async with self._pool.acquire() as conn:
-            await conn.executemany(
-                """
-                INSERT INTO products (slug, name, brand, kcal, protein, fat, carbs, barcode, is_liquid, unit, source, default_serving_g, serving_name, emoji, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, 'unknown'), $12, $13, $14, now())
-                ON CONFLICT (slug) DO UPDATE SET
-                    name      = COALESCE(EXCLUDED.name, products.name),
-                    brand     = COALESCE(EXCLUDED.brand, products.brand),
-                    kcal      = COALESCE(EXCLUDED.kcal, products.kcal),
-                    protein   = COALESCE(EXCLUDED.protein, products.protein),
-                    fat       = COALESCE(EXCLUDED.fat, products.fat),
-                    carbs     = COALESCE(EXCLUDED.carbs, products.carbs),
-                    barcode   = COALESCE(EXCLUDED.barcode, products.barcode),
-                    is_liquid = COALESCE(EXCLUDED.is_liquid, products.is_liquid),
-                    unit      = COALESCE(EXCLUDED.unit, products.unit),
-                    source    = COALESCE(EXCLUDED.source, products.source),
-                    default_serving_g = COALESCE(EXCLUDED.default_serving_g, products.default_serving_g),
-                    serving_name      = COALESCE(EXCLUDED.serving_name, products.serving_name),
-                    emoji             = COALESCE(EXCLUDED.emoji, products.emoji),
-                    updated_at = now()
-                """,
-                [
-                    (
-                        r["slug"], r.get("name"), r.get("brand"), r.get("kcal"), r.get("protein"),
-                        r.get("fat"), r.get("carbs"), r.get("barcode"), r.get("is_liquid"), r.get("unit"),
-                        r.get("source"), r.get("default_serving_g"), r.get("serving_name"), r.get("emoji"),
-                    )
-                    for r in rows
-                ],
-            )
 
     async def get_query_alias(self, query_norm: str) -> Optional[dict]:
         async with self._pool.acquire() as conn:
