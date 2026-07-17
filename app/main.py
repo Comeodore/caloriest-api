@@ -187,11 +187,15 @@ def _unit_for(is_liquid) -> Optional[str]:
 
 
 def _search_item(u: dict) -> dict:
+    per100g = u.get("per100g") or {}
     return {
         "slug": u["slug"],
         "name": u["name"],
         "brand": u["brand"],
         "kcal100": u["kcal100"],
+        "protein100": per100g.get("protein"),
+        "fat100": per100g.get("fat"),
+        "carbs100": per100g.get("carbs"),
         "isLiquid": u["isLiquid"],
         "unit": _unit_for(u["isLiquid"]),
         "source": u["source"],
