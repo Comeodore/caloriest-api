@@ -10,8 +10,8 @@ logger = logging.getLogger(__name__)
 BASE_URL = "https://sf-ecom-api.silpo.ua"
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"
 _NUM = re.compile(r"[-+]?\d+(?:[.,]\d+)?")
-_LIQUID_UNIT = re.compile(r"(мл|ml|\bл\b|\bl\b)", re.IGNORECASE)
-_SOLID_UNIT = re.compile(r"(кг|kg|\bг\b|\bg\b|гр)", re.IGNORECASE)
+_LIQUID_UNIT = re.compile(r"\d\s*(мл|ml|л|l)\b", re.IGNORECASE)
+_SOLID_UNIT = re.compile(r"\d\s*(кг|kg|гр|г|g)\b", re.IGNORECASE)
 
 
 def _num(v) -> Optional[float]:
