@@ -51,6 +51,10 @@ def _is_liquid(item: dict) -> Optional[bool]:
     volume = item.get("volume")
     if isinstance(volume, str) and _LIQUID_UNIT.search(volume):
         return True
+    if isinstance(volume, (int, float)) and volume > 0:
+        return True
+    if _num(item.get("weight")):
+        return False
     return None
 
 
