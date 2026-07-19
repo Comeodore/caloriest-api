@@ -2,6 +2,10 @@ import re
 import unicodedata
 
 _PKG = re.compile(r"\d+[.,]?\d*\s*(мл|ml|л|l|г|g|гр|кг|kg|шт|мг|mg)\b", re.IGNORECASE)
+_PACK = re.compile(
+    r"(?:\d+\s*[xх×*]\s*)?\d+(?:[.,]\d+)?\s*(мл|ml|л|l|гр|г|g|кг|kg|шт|мг|mg)\b\.?(?:\s*[xх×*]\s*\d+)?",
+    re.IGNORECASE,
+)
 _KEEP = re.compile(r"[^\w.\s]", re.UNICODE)
 
 
@@ -18,6 +22,14 @@ def dedup_key(name, brand) -> str:
     tokens = [t.strip(".") for t in s.split()]
     tokens = [t for t in tokens if len(t) >= 2]
     return " ".join(sorted(set(tokens)))
+
+
+def strip_pack_size(name):
+    if not name:
+        return name
+    stripped = _PACK.sub(" ", name)
+    stripped = re.sub(r"\s+", " ", stripped).strip(" -–—·,.")
+    return stripped if len(stripped) >= 3 else name
 
 
 def strip_brand_from_name(name, brand):

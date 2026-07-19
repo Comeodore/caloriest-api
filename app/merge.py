@@ -1,6 +1,6 @@
 import logging
 
-from app.text import dedup_key, strip_brand_from_name
+from app.text import dedup_key, strip_brand_from_name, strip_pack_size
 
 logger = logging.getLogger(__name__)
 
@@ -11,7 +11,7 @@ def _unify(item: dict) -> dict:
         slug = f"zakaz:{item['ean']}"
     else:
         slug = f"silpo:{item['id']}"
-    name = strip_brand_from_name(item.get("name"), item.get("brand"))
+    name = strip_pack_size(strip_brand_from_name(item.get("name"), item.get("brand")))
     return {
         "slug": slug,
         "source": prov,
@@ -19,6 +19,7 @@ def _unify(item: dict) -> dict:
         "brand": item.get("brand"),
         "kcal100": item["per100g"].get("kcal"),
         "isLiquid": item.get("isLiquid"),
+        "packSize": item.get("packSize"),
         "per100g": item["per100g"],
         "barcode": item.get("ean"),
         "weight": item.get("weight"),

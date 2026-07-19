@@ -37,6 +37,17 @@ def _is_liquid(display_ratio: Optional[str]) -> Optional[bool]:
     return None
 
 
+_PACK_RATIO = re.compile(r"(\d+(?:[.,]\d+)?)\s*(мл|ml|л|l|кг|kg|гр|г|g)\b", re.IGNORECASE)
+
+
+def _pack_size(display_ratio: Optional[str]) -> Optional[float]:
+    m = _PACK_RATIO.search(display_ratio or "")
+    if not m:
+        return None
+    value = float(m.group(1).replace(",", "."))
+    return value * 1000 if m.group(2).lower() in ("л", "l", "кг", "kg") else value
+
+
 IMAGE_BASE = "https://images.silpo.ua/products"
 IMAGE_SIZE = "300x300"
 IMAGE_SIZE_LARGE = "800x800"
@@ -60,6 +71,7 @@ def _map_list_item(item: dict) -> Optional[dict]:
         "brand": (item.get("brandTitle") or "").strip() or None,
         "displayRatio": item.get("displayRatio"),
         "isLiquid": _is_liquid(item.get("displayRatio")),
+        "packSize": _pack_size(item.get("displayRatio")),
         "per100g": {"kcal": None, "protein": None, "fat": None, "carbs": None},
         "hasNutrition": False,
         "imageURL": _image_url(item),
@@ -139,6 +151,7 @@ class SilpoClient:
             "country": (detail.get("countryOfOrigin") or None),
             "displayRatio": detail.get("displayRatio"),
             "isLiquid": _is_liquid(detail.get("displayRatio")),
+            "packSize": _pack_size(detail.get("displayRatio")),
             "per100g": per100,
             "hasNutrition": per100["kcal"] is not None,
             "imageURL": _image_url(detail),

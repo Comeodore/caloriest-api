@@ -24,7 +24,7 @@ from app.merge import merge_results
 from app.nutrition import macros_consistent
 from app.off import OpenFoodFactsClient
 from app.silpo import SilpoClient
-from app.text import strip_brand_from_name
+from app.text import strip_brand_from_name, strip_pack_size
 from app.zakaz import ZakazClient, gtin14
 
 SHARE_TTL_DAYS = 30
@@ -186,6 +186,17 @@ def _unit_for(is_liquid) -> Optional[str]:
     return None
 
 
+SERVING_MAX_LIQUID = 600.0
+SERVING_MAX_SOLID = 300.0
+
+
+def _default_serving(is_liquid, pack_size) -> Optional[float]:
+    if not pack_size or pack_size <= 0:
+        return None
+    limit = SERVING_MAX_LIQUID if is_liquid else SERVING_MAX_SOLID
+    return pack_size if pack_size <= limit else None
+
+
 def _search_item(u: dict) -> dict:
     per100g = u.get("per100g") or {}
     return {
@@ -198,6 +209,7 @@ def _search_item(u: dict) -> dict:
         "carbs100": per100g.get("carbs"),
         "isLiquid": u["isLiquid"],
         "unit": _unit_for(u["isLiquid"]),
+        "defaultServingG": _default_serving(u["isLiquid"], u.get("packSize")),
         "source": u["source"],
         "imageURL": u.get("imageURL"),
     }
@@ -216,7 +228,7 @@ def _payload(row: dict, cached: bool, found: bool = True, barcode: Optional[str]
         "source": row.get("source") or "unknown",
         "barcode": barcode if barcode is not None else row.get("barcode"),
         "slug": row.get("slug"),
-        "name": strip_brand_from_name(row.get("name"), row.get("brand")),
+        "name": strip_pack_size(strip_brand_from_name(row.get("name"), row.get("brand"))),
         "brand": row.get("brand"),
         "isLiquid": _coerce_is_liquid(row.get("is_liquid"), row.get("unit")),
         "unit": row.get("unit"),
@@ -253,11 +265,11 @@ def _payload_from_mapped(mapped: dict, barcode: Optional[str] = None) -> dict:
         "source": mapped["provenance"],
         "barcode": barcode if barcode is not None else mapped.get("ean"),
         "slug": slug,
-        "name": strip_brand_from_name(mapped.get("name"), mapped.get("brand")),
+        "name": strip_pack_size(strip_brand_from_name(mapped.get("name"), mapped.get("brand"))),
         "brand": mapped.get("brand"),
         "isLiquid": _coerce_is_liquid(liq, _unit_for(liq)),
         "unit": _unit_for(liq),
-        "defaultServingG": None,
+        "defaultServingG": _default_serving(liq, mapped.get("packSize")),
         "servingName": None,
         "emoji": None,
         "imageURL": _proxy_image_url(slug, mapped.get("imageURL")),
@@ -385,6 +397,7 @@ async def _persist_selected(mapped: dict, barcode: Optional[str] = None) -> None
             is_liquid=liq,
             unit=_unit_for(liq),
             source=mapped["provenance"],
+            default_serving_g=_default_serving(liq, mapped.get("packSize")),
             image_url=mapped.get("imageLargeURL") or mapped.get("imageURL"),
         )
     except Exception as e:
