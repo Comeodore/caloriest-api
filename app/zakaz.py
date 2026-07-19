@@ -58,11 +58,19 @@ def _is_liquid(item: dict) -> Optional[bool]:
     return None
 
 
-def _image_url(item: dict) -> Optional[str]:
+_IMG_SIZES = ("s350x350", "s150x150", "s1350x1350")
+_IMG_SIZES_LARGE = ("s1350x1350", "s350x350", "s150x150")
+
+
+def _image_url(item: dict, sizes: tuple = _IMG_SIZES) -> Optional[str]:
     img = item.get("img") or {}
     if not isinstance(img, dict):
         return None
-    return img.get("s350x350") or img.get("s150x150") or img.get("s1350x1350")
+    for key in sizes:
+        url = img.get(key)
+        if url:
+            return url
+    return None
 
 
 def _map_product(item: dict, store_id: str) -> Optional[dict]:
@@ -83,6 +91,7 @@ def _map_product(item: dict, store_id: str) -> Optional[dict]:
         "country": (item.get("country") or None),
         "hasNutrition": per100["kcal"] is not None,
         "imageURL": _image_url(item),
+        "imageLargeURL": _image_url(item, _IMG_SIZES_LARGE),
     }
 
 

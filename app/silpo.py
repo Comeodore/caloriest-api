@@ -37,12 +37,14 @@ def _is_liquid(display_ratio: Optional[str]) -> Optional[bool]:
     return None
 
 
-IMAGE_BASE = "https://images.silpo.ua/products/300x300"
+IMAGE_BASE = "https://images.silpo.ua/products"
+IMAGE_SIZE = "300x300"
+IMAGE_SIZE_LARGE = "800x800"
 
 
-def _image_url(item: dict) -> Optional[str]:
+def _image_url(item: dict, size: str = IMAGE_SIZE) -> Optional[str]:
     icon = (item.get("icon") or "").strip()
-    return f"{IMAGE_BASE}/{icon}" if icon else None
+    return f"{IMAGE_BASE}/{size}/{icon}" if icon else None
 
 
 def _map_list_item(item: dict) -> Optional[dict]:
@@ -61,6 +63,7 @@ def _map_list_item(item: dict) -> Optional[dict]:
         "per100g": {"kcal": None, "protein": None, "fat": None, "carbs": None},
         "hasNutrition": False,
         "imageURL": _image_url(item),
+        "imageLargeURL": _image_url(item, IMAGE_SIZE_LARGE),
     }
 
 
@@ -139,6 +142,7 @@ class SilpoClient:
             "per100g": per100,
             "hasNutrition": per100["kcal"] is not None,
             "imageURL": _image_url(detail),
+            "imageLargeURL": _image_url(detail, IMAGE_SIZE_LARGE),
         }
 
     async def enrich(self, items: list, top_k: int) -> list:

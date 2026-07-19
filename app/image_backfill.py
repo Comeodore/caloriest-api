@@ -74,7 +74,7 @@ class ImageResolver:
                     mapped.get("ean") or ean,
                     mapped.get("isLiquid"),
                     "zakaz",
-                    mapped["imageURL"],
+                    mapped.get("imageLargeURL") or mapped["imageURL"],
                 )
                 url = self._url(slug)
         self._by_barcode[ean] = url
@@ -100,7 +100,8 @@ class ImageResolver:
             if dedup_key(m.get("name"), m.get("brand")) == key and m.get("imageURL"):
                 slug = f"zakaz:{m['ean']}"
                 await self._upsert(
-                    slug, m.get("name"), m.get("brand"), m["per100g"], m.get("ean"), m.get("isLiquid"), "zakaz", m["imageURL"]
+                    slug, m.get("name"), m.get("brand"), m["per100g"], m.get("ean"), m.get("isLiquid"), "zakaz",
+                    m.get("imageLargeURL") or m["imageURL"]
                 )
                 url = self._url(slug)
                 break
@@ -113,7 +114,8 @@ class ImageResolver:
                 if dedup_key(m.get("name"), m.get("brand")) == key and m.get("imageURL"):
                     slug = f"silpo:{m['id']}"
                     await self._upsert(
-                        slug, m.get("name"), m.get("brand"), m["per100g"], None, m.get("isLiquid"), "silpo", m["imageURL"]
+                        slug, m.get("name"), m.get("brand"), m["per100g"], None, m.get("isLiquid"), "silpo",
+                        m.get("imageLargeURL") or m["imageURL"]
                     )
                     url = self._url(slug)
                     break

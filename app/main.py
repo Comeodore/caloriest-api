@@ -385,7 +385,7 @@ async def _persist_selected(mapped: dict, barcode: Optional[str] = None) -> None
             is_liquid=liq,
             unit=_unit_for(liq),
             source=mapped["provenance"],
-            image_url=mapped.get("imageURL"),
+            image_url=mapped.get("imageLargeURL") or mapped.get("imageURL"),
         )
     except Exception as e:
         logger.warning(f"⚠️ persist selected {_slug_for(mapped)} error: {e}")
