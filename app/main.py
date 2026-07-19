@@ -424,7 +424,7 @@ async def search(q: str = Query(..., min_length=1), page: int = 0):
 
 
 @app.get("/v1/product", dependencies=[Depends(require_auth)])
-async def product(slug: str, name: Optional[str] = None, brand: Optional[str] = None):
+async def product(slug: str):
     if slug.startswith("zakaz:") or slug.startswith("off:"):
         ean = slug.split(":", 1)[1]
         mapped = await zakaz.barcode(ean)

@@ -67,19 +67,6 @@ class Database:
             row = await conn.fetchrow("SELECT * FROM products WHERE slug = $1", slug)
             return dict(row) if row else None
 
-    async def get_product_by_barcode(self, barcode: str) -> Optional[dict]:
-        stripped = barcode.lstrip("0") or barcode
-        async with self._pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                SELECT * FROM products
-                WHERE barcode = $1 OR ltrim(barcode, '0') = $2
-                ORDER BY updated_at DESC LIMIT 1
-                """,
-                barcode, stripped,
-            )
-            return dict(row) if row else None
-
     async def upsert_product(
         self,
         slug: str,

@@ -19,9 +19,10 @@ record for user data; this service is read-only food data + recipe-share tokens.
 ## Endpoints (`/v1`, all require `Authorization: Bearer <Firebase ID token>` or `X-Admin-Token`)
 
 - `GET /v1/search?q=&page=` — parallel zakaz + Silpo fan-out, deduped (see `app/merge.py`).
-  Items carry a provenance slug: `zakaz:<ean>` / `silpo:<id>`. Results cached to Postgres.
-- `GET /v1/product?slug=` — routes by slug prefix; cache-first, then live fetch.
-- `GET /v1/barcode/{ean}` — zakaz store fan-out → Gemini barcode fallback → `404 {found:false}`.
+  Items carry a provenance slug: `zakaz:<ean>` / `silpo:<id>`. Search persists nothing —
+  a product lands in Postgres only when picked (`/v1/product`) or scanned (`/v1/barcode`).
+- `GET /v1/product?slug=` — routes by slug prefix; live retailer fetch, persists the pick.
+- `GET /v1/barcode/{ean}` — zakaz store fan-out → Open Food Facts → Gemini fallback → `404 {found:false}`.
 - `GET /v1/ai?q=` — Gemini grounded lookup, cached (`gemini_queries` alias).
 - `POST/GET/DELETE /v1/recipe-share[/{token}]` — recipe sharing (Postgres, 30-day TTL).
 - `GET /.well-known/apple-app-site-association`, `GET /r/{token}` — Universal Links.
