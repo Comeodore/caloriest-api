@@ -3,5 +3,5 @@ uvicorn[standard]==0.34.0
 pydantic-settings==2.7.0
 httpx==0.28.1
 asyncpg==0.30.0
-google-genai==1.21.1
+google-genai==1.75.0
 firebase-admin==6.6.0

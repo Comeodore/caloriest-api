@@ -5,6 +5,8 @@ from typing import Optional
 
 import httpx
 
+from app.nutrition import resolve_zero_macro
+
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://stores-api.zakaz.ua"
@@ -75,6 +77,7 @@ def _image_url(item: dict, sizes: tuple = _IMG_SIZES) -> Optional[str]:
 
 def _map_product(item: dict, store_id: str) -> Optional[dict]:
     per100 = _nutrition(item.get("nutrition_facts"))
+    derived = resolve_zero_macro(per100)
     producer = item.get("producer") or {}
     brand = producer.get("trademark") if isinstance(producer, dict) else None
     ean = item.get("ean")
@@ -90,7 +93,9 @@ def _map_product(item: dict, store_id: str) -> Optional[dict]:
         "weight": _num(item.get("weight")),
         "packSize": _num(item.get("volume")) or _num(item.get("weight")),
         "country": (item.get("country") or None),
-        "hasNutrition": per100["kcal"] is not None,
+        "hasEnergy": per100["kcal"] is not None,
+        "hasNutrition": all(per100[k] is not None for k in ("kcal", "protein", "fat", "carbs")),
+        "macrosDerived": derived,
         "imageURL": _image_url(item),
         "imageLargeURL": _image_url(item, _IMG_SIZES_LARGE),
     }
@@ -110,7 +115,7 @@ class ZakazClient:
     async def close(self) -> None:
         await self._client.aclose()
 
-    async def search(self, query: str, limit: int = 30, page: int = 0) -> list:
+    async def search(self, query: str, limit: int = 30, page: int = 0, require_macros: bool = True) -> list:
         params = {"q": query}
         if page and page > 0:
             params["page"] = page
@@ -126,12 +131,13 @@ class ZakazClient:
         except Exception as e:
             logger.warning(f"⚠️ zakaz search '{query}' error: {e}")
             return []
+        gate = "hasNutrition" if require_macros else "hasEnergy"
         out = []
         for item in results[:limit]:
             mapped = _map_product(item, self._search_store)
-            if mapped and mapped["hasNutrition"] and mapped["name"]:
+            if mapped and mapped[gate] and mapped["name"]:
                 out.append(mapped)
-        logger.info(f"🛒 zakaz search '{query}' -> {len(out)}/{len(results)} with nutrition")
+        logger.info(f"🛒 zakaz search '{query}' -> {len(out)}/{len(results)} usable ({gate})")
         return out
 
     async def _product_in_store(self, store_id: str, ean: str) -> Optional[dict]:
@@ -147,11 +153,12 @@ class ZakazClient:
             logger.warning(f"⚠️ zakaz product {store_id}/{ean} error: {e}")
             return None
 
-    async def barcode(self, ean: str) -> Optional[dict]:
+    async def barcode(self, ean: str, require_macros: bool = True) -> Optional[dict]:
         code = gtin14(ean)
+        gate = "hasNutrition" if require_macros else "hasEnergy"
         for store_id in self._barcode_stores:
             mapped = await self._product_in_store(store_id, code)
-            if mapped and mapped["hasNutrition"]:
+            if mapped and mapped[gate]:
                 logger.info(f"🔎 zakaz barcode {code} found in store {store_id}")
                 return mapped
         logger.info(f"🔎 zakaz barcode {code} not found (checked {len(self._barcode_stores)} stores)")

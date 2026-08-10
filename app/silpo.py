@@ -5,6 +5,8 @@ from typing import Optional
 
 import httpx
 
+from app.nutrition import resolve_zero_macro
+
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://sf-ecom-api.silpo.ua"
@@ -73,6 +75,7 @@ def _map_list_item(item: dict) -> Optional[dict]:
         "isLiquid": _is_liquid(item.get("displayRatio")),
         "packSize": _pack_size(item.get("displayRatio")),
         "per100g": {"kcal": None, "protein": None, "fat": None, "carbs": None},
+        "hasEnergy": False,
         "hasNutrition": False,
         "imageURL": _image_url(item),
         "imageLargeURL": _image_url(item, IMAGE_SIZE_LARGE),
@@ -141,6 +144,7 @@ class SilpoClient:
                 logger.warning(f"⚠️ silpo detail {product_id} error: {e}")
                 return None
         per100 = _parse_nutrient(detail)
+        derived = resolve_zero_macro(per100)
         return {
             "provenance": "silpo",
             "id": product_id,
@@ -153,7 +157,9 @@ class SilpoClient:
             "isLiquid": _is_liquid(detail.get("displayRatio")),
             "packSize": _pack_size(detail.get("displayRatio")),
             "per100g": per100,
-            "hasNutrition": per100["kcal"] is not None,
+            "hasEnergy": per100["kcal"] is not None,
+            "hasNutrition": all(per100[k] is not None for k in ("kcal", "protein", "fat", "carbs")),
+            "macrosDerived": derived,
             "imageURL": _image_url(detail),
             "imageLargeURL": _image_url(detail, IMAGE_SIZE_LARGE),
         }

@@ -3,6 +3,8 @@ from typing import Optional
 
 import httpx
 
+from app.nutrition import resolve_zero_macro
+
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://world.openfoodfacts.org"
@@ -51,6 +53,14 @@ class OpenFoodFactsClient:
             logger.info(f"🌍 OFF barcode {ean} has no per-100g energy -> miss")
             return None
 
+        per100 = {
+            "kcal": kcal,
+            "protein": _num(nutriments.get("proteins_100g")),
+            "fat": _num(nutriments.get("fat_100g")),
+            "carbs": _num(nutriments.get("carbohydrates_100g")),
+        }
+        derived = resolve_zero_macro(per100)
+
         per_unit = (product.get("nutrition_data_per") or "").strip().lower()
         is_liquid = True if per_unit == "100ml" else (False if per_unit == "100g" else None)
         brand = (product.get("brands") or "").split(",")[0].strip() or None
@@ -60,13 +70,10 @@ class OpenFoodFactsClient:
             "ean": ean,
             "name": (product.get("product_name") or "").strip() or None,
             "brand": brand,
-            "per100g": {
-                "kcal": kcal,
-                "protein": _num(nutriments.get("proteins_100g")),
-                "fat": _num(nutriments.get("fat_100g")),
-                "carbs": _num(nutriments.get("carbohydrates_100g")),
-            },
+            "per100g": per100,
             "isLiquid": is_liquid,
-            "hasNutrition": True,
+            "hasEnergy": True,
+            "hasNutrition": all(per100[k] is not None for k in ("kcal", "protein", "fat", "carbs")),
+            "macrosDerived": derived,
             "imageURL": (product.get("image_front_url") or "").strip() or None,
         }

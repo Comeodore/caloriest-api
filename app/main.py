@@ -21,7 +21,7 @@ from app.gemini import GeminiClient, make_slug
 from app.image_backfill import ImageBackfiller
 from app.images import MEDIA_TYPES, ImageStore
 from app.merge import merge_results
-from app.nutrition import macros_consistent
+from app.nutrition import macros_consistent, resolve_zero_macro
 from app.off import OpenFoodFactsClient
 from app.silpo import SilpoClient
 from app.text import strip_brand_from_name, strip_pack_size
@@ -295,14 +295,21 @@ def _mapped_consistent(mapped: dict, label: str) -> bool:
 async def _upsert_gemini_product(data: dict, barcode: Optional[str]) -> dict:
     is_liquid = bool(data.get("is_liquid"))
     slug = make_slug(data.get("brand"), data.get("product_name"))
+    per100 = {
+        "kcal": _num(data.get("calories")),
+        "protein": _num(data.get("protein")),
+        "fat": _num(data.get("fat")),
+        "carbs": _num(data.get("carbs")),
+    }
+    resolve_zero_macro(per100)
     return await db.upsert_product(
         slug,
         data.get("product_name"),
         data.get("brand"),
-        _num(data.get("calories")),
-        _num(data.get("protein")),
-        _num(data.get("fat")),
-        _num(data.get("carbs")),
+        per100["kcal"],
+        per100["protein"],
+        per100["fat"],
+        per100["carbs"],
         barcode=barcode if barcode is not None else data.get("barcode"),
         is_liquid=is_liquid,
         unit="ml" if is_liquid else "g",

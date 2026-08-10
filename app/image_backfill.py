@@ -62,7 +62,7 @@ class ImageResolver:
             url = self._url(row["slug"])
         else:
             self.lookups += 1
-            mapped = await self._zakaz.barcode(ean)
+            mapped = await self._zakaz.barcode(ean, require_macros=False)
             await asyncio.sleep(self._delay)
             if mapped and mapped.get("imageURL"):
                 slug = f"zakaz:{mapped.get('ean') or ean}"
@@ -94,7 +94,7 @@ class ImageResolver:
         url = None
 
         self.lookups += 1
-        zres = await self._zakaz.search(query, 10)
+        zres = await self._zakaz.search(query, 10, require_macros=False)
         await asyncio.sleep(self._delay)
         for m in zres:
             if dedup_key(m.get("name"), m.get("brand")) == key and m.get("imageURL"):

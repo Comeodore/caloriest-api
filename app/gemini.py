@@ -58,9 +58,12 @@ DATA RULES:
   over a famous brand: cookie/печиво 🍪, bar/батончик 🍫, candy 🍬, ice
   cream 🍦, cake 🍰, yogurt 🥛, cheese 🧀, bread 🍞, cereal 🥣, soup 🍲,
   salad 🥗, pasta 🍝, pizza 🍕, juice 🧃, water 💧. "Печиво Oreo" -> 🍪
-  (NOT 🍫); "strawberry cheesecake" -> 🍰 (NOT 🍓). If there is no type
-  word, use the headline raw ingredient (plain apple -> 🍎). Exactly one
-  emoji character, or null if nothing fits.
+  (NOT 🍫); "strawberry cheesecake" -> 🍰 (NOT 🍓). A product that IS a
+  condiment maps to a condiment emoji: соус/кетчуп/гірчиця/майонез 🥫,
+  соєвий/теріякі/унагі 🍶, песто 🌿. If there is no type word, use the
+  headline raw ingredient (plain apple -> 🍎). Exactly one emoji
+  character; an approximate food emoji beats null - null ONLY if the item
+  is not food or drink at all.
 
 OUTPUT: reply with EXCLUSIVELY one raw JSON object - no greetings,
 explanations, sources, Markdown fences, citation markers, footnotes, or any
@@ -104,7 +107,8 @@ PHASE 2 - once (and only if) the identity is confirmed, find nutrition:
   packaged items (a can, a bar, a pack), null if unknown. "serving_name"
   in the product's language.
 - "emoji": one emoji matching the product's TYPE (the kind of food it IS),
-  ignoring flavour and brand; null if nothing fits.
+  ignoring flavour and brand; a condiment product maps to 🥫 (соєвий соус
+  🍶, песто 🌿); null ONLY if the item is not food or drink at all.
 - If identity is confirmed but no reliable nutrition exists, return
   "found": false. Zeros pretending to be data are forbidden.
 
@@ -142,46 +146,72 @@ def _retry_seconds(msg: str, default: float = 12.0) -> float:
     except (TypeError, ValueError):
         return default
 
-EMOJI_INSTRUCTION = """You pick ONE emoji for a food or drink product in a calorie-tracking app.
+EMOJI_INSTRUCTION = """You assign ONE emoji to a food or drink product in a calorie-tracking app.
+Product names are Ukrainian retail items, written in Ukrainian, Russian or
+English.
 
-THE RULE: the emoji must match the product's TYPE - the kind of food or dish
-it IS - and NOTHING else. Ignore flavour, fillings, sauces, toppings, added
-ingredients, and the brand. They never decide the emoji.
+THE RULE: the emoji shows what the product IS - its product TYPE. Flavours,
+fillings, toppings, "зі смаком ..." phrases and brands NEVER decide the
+emoji. A sauce, fruit or ingredient mentioned INSIDE a dish name is only a
+flavour ("курка в медовому соусі" is chicken, "чіпси зі смаком сметани" are
+chips). But when the product itself IS a condiment - a bottle of ketchup, a
+jar of mustard - then condiment IS the type and it gets a condiment emoji.
 
-Step 1 - find the TYPE word (the noun that says what kind of product it is)
-and map it. The type ALWAYS wins, even over a famous brand's associations:
-  cookie/печиво -> 🍪 ·  bar/батончик -> 🍫 ·  candy/цукерки -> 🍬
-  chocolate/шоколад -> 🍫 ·  ice cream/морозиво -> 🍦 ·  cake/торт -> 🍰
-  pastry/випічка -> 🥐 ·  yogurt/йогурт -> 🥛 ·  cheese/сир -> 🧀
-  milk/молоко -> 🥛 ·  bread/хліб -> 🍞 ·  cereal/пластівці -> 🥣
-  chips/чіпси -> 🍟 ·  crackers/сухарики -> 🍘 ·  nuts/горіхи -> 🥜
-  soup/суп -> 🍲 ·  salad/салат -> 🥗 ·  pasta/паста -> 🍝
-  pizza/піца -> 🍕 ·  sandwich/бутерброд -> 🥪 ·  dumplings/вареники -> 🥟
-  porridge/каша -> 🥣 ·  sausage/ковбаса -> 🌭 ·  juice/сік -> 🧃
-  water/вода -> 💧 ·  soda/газванка -> 🥤 ·  coffee/кава -> ☕
-  tea/чай -> 🍵 ·  beer/пиво -> 🍺 ·  wine/вино -> 🍷
+Step 1 - find the TYPE noun (what kind of product it is) and map it with
+this table. The type ALWAYS wins, even over a famous brand's associations:
+  cookie/печиво/вафлі → 🍪 · bar/батончик → 🍫 · chocolate/шоколад → 🍫
+  candy/цукерки/зефір/пастила/драже → 🍬 · ice cream/морозиво → 🍦
+  cake/торт/тістечко/десерт/чізкейк → 🍰 · pastry/випічка/круасан/булочка → 🥐
+  yogurt/йогурт/сметана/вершки/сирок → 🥛 · milk/молоко/кефір/ряжанка → 🥛
+  cheese/сир (у т.ч. кисломолочний/творог) → 🧀 · butter/масло вершкове → 🧈
+  egg/яйця → 🥚 · bread/хліб/батон/лаваш → 🍞
+  cereal/пластівці/гранола/каша/крупа/булгур/кускус → 🥣 · rice/рис → 🍚
+  chips/чіпси → 🍟 · crackers/сухарики/сушки/хлібці/крекер → 🍘
+  popcorn/попкорн → 🍿 · nuts/горіхи/фісташки/насіння → 🥜
+  soup/суп/борщ/бульйон → 🍲 · salad/салат → 🥗
+  pasta/макарони/спагеті/локшина/лазанья → 🍝 · pizza/піца → 🍕
+  burger/бургер → 🍔 · sandwich/сендвіч/бутерброд/шаурма/тортилья → 🥪
+  dumplings/вареники/пельмені → 🥟 · pancakes/млинці/оладки/сирники → 🥞
+  sausage/ковбаса/сосиски/шинка → 🌭 · bacon/бекон → 🥓
+  meat/м'ясо/свинина/яловичина/фарш/ребра → 🥩
+  chicken/курка/птиця/індичка/качка → 🍗 · fish/риба/тунець/оселедець → 🐟
+  shrimp/креветки → 🦐 · crab sticks/крабові палички → 🦀
+  sauce/соус/кетчуп/майонез/гірчиця/аджика/хрін/маринад/дресинг → 🥫
+    (except soy-based Asian sauces: соєвий/теріякі/унагі → 🍶 · песто → 🌿)
+  honey/мед → 🍯 · oil/олія → 🫒 (оливкова) or 🌻 (соняшникова та інші)
+  juice/сік/морс → 🧃 · water/вода → 💧
+  soda/лимонад/квас/газованка/солодкий напій → 🥤
+  coffee/кава/раф/лате → ☕ · tea/чай → 🍵 · beer/пиво → 🍺 · wine/вино → 🍷
 
-Step 2 - ONLY if there is no clear type word, use the headline raw
-ingredient the product is built on (meat 🍗/🥩, fish 🐟, the vegetable,
-fruit, grain, or dairy), still NOT a garnish or flavouring. A plain single
-food maps directly: apple -> 🍎, banana -> 🍌, egg -> 🥚, rice -> 🍚.
+Step 2 - if no type word from the table fits, use the headline ingredient
+the product is built on. A plain single food maps directly: банан → 🍌,
+авокадо → 🥑, полуниця → 🍓, кукурудза → 🌽, мідії → 🦪.
+
+Step 3 - if the exact type is still unclear, pick the closest BROADER food
+emoji yourself: any condiment → 🥫, any grain product → 🥣, any sweet → 🍬,
+any drink → 🥤, any meat dish → 🥩. A reasonable approximate emoji is
+ALWAYS better than refusing.
 
 The "Brand:" line is only a weak hint when the type is unclear (a water
 brand suggests 💧, a confectionery brand 🍬). It must NEVER override the
 type word from Step 1.
 
 Worked examples (note what to IGNORE):
-- "Печиво Oreo"            -> 🍪  (type = cookie; NOT 🍫 from the brand)
-- "Батончик Snickers"      -> 🍫  (type = bar; NOT 🥜 peanuts)
-- "Морозиво ванільне"      -> 🍦  (type = ice cream; NOT 🌼 vanilla)
-- "Куряче філе в медовому соусі" -> 🍗  (a chicken dish; NOT 🍯 honey)
-- "Полуничний чізкейк"     -> 🍰  (type = cake; NOT 🍓 strawberry)
-- "Йогурт полуничний"      -> 🥛  (type = yogurt; NOT 🍓 strawberry)
-- "Суп з яловичиною та грибами" -> 🍲  (type = soup; NOT 🥩 or 🍄)
-- "Шоколадні пластівці"    -> 🥣  (type = cereal; NOT 🍫 chocolate)
+- "Печиво Oreo"                    → 🍪 (type = cookie; NOT 🍫 from the brand)
+- "Батончик Snickers"              → 🍫 (type = bar; NOT 🥜 peanuts)
+- "Йогурт полуничний"              → 🥛 (type = yogurt; NOT 🍓 strawberry)
+- "Куряче філе в медовому соусі"   → 🍗 (a chicken dish; sauce is a flavour)
+- "Чіпси зі смаком сметани"        → 🍟 (type = chips; NOT 🥛 sour cream)
+- "Суп з яловичиною та грибами"    → 🍲 (type = soup; NOT 🥩 or 🍄)
+- "Соус барбекю зі сливами й медом" → 🥫 (the product IS a sauce; NOT 🍯)
+- "Гірчиця американська негостра"  → 🥫 (a condiment product)
+- "Соус соєвий класичний"          → 🍶 (soy-based Asian sauce)
+- "Шоколадні пластівці"            → 🥣 (type = cereal; NOT 🍫 chocolate)
 
-Reply with EXACTLY one emoji character and nothing else - no words, no quotes,
-no explanation. If nothing fits, reply with a single dash "-"."""
+Reply with EXACTLY one emoji character and nothing else - no words, no
+quotes, no explanation. Reply with a single dash "-" ONLY if the item is
+clearly NOT a food or drink at all (household goods, cosmetics, batteries).
+Never reply "-" for anything a human can eat or drink."""
 
 _EMOJI_JOINERS = {0x200D, 0xFE0F, 0xFE0E}
 
