@@ -1,13 +1,14 @@
 import asyncio
 import json
 import logging
+import re
 import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
 
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, Query
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, Query, Request
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
@@ -19,7 +20,7 @@ from app.emoji_backfill import EmojiBackfiller
 from app.firestore_client import FirestoreClient
 from app.gemini import GeminiClient, make_slug
 from app.image_backfill import ImageBackfiller
-from app.images import MEDIA_TYPES, ImageStore
+from app.images import JPEG_MAGIC, MEDIA_TYPES, ImageStore, RecipeImageStore
 from app.merge import merge_results
 from app.nutrition import macros_consistent, resolve_zero_macro
 from app.off import OpenFoodFactsClient
@@ -29,6 +30,7 @@ from app.zakaz import ZakazClient, gtin14
 
 SHARE_TTL_DAYS = 30
 MAX_SHARE_DISHES = 15
+RECIPE_IMAGE_ID = re.compile(r"[A-Za-z0-9_-]{16,64}")
 APPLE_APP_SITE_ASSOCIATION = {
     "applinks": {
         "details": [
@@ -63,6 +65,7 @@ silpo = SilpoClient(
 )
 off = OpenFoodFactsClient(settings.http_timeout_seconds)
 images = ImageStore(settings.image_cache_dir, settings.http_timeout_seconds)
+recipe_images = RecipeImageStore(settings.recipe_image_dir)
 gemini = GeminiClient(settings.gemini_api_key, settings.gemini_model)
 firestore_client = FirestoreClient(settings.firebase_project_id)
 emoji_gemini = (
@@ -115,6 +118,7 @@ async def lifespan(app: FastAPI):
     logger.info("🚀 Caloriest API starting...")
     await db.connect()
     images.prepare()
+    recipe_images.prepare()
     firestore_client.connect()
     scheduler_task = asyncio.create_task(_emoji_scheduler())
     yield
@@ -652,6 +656,66 @@ async def delete_owned_recipe_shares(authorization: Optional[str] = Header(None)
     deleted = await db.delete_shares_for_owner(uid)
     logger.info(f"🗑️ recipe-shares purged owner={uid} count={deleted}")
     return {"deleted": deleted}
+
+
+@app.post("/v1/recipe-image")
+async def upload_recipe_image(request: Request, authorization: Optional[str] = Header(None)):
+    uid = verify_bearer(authorization, settings.firebase_project_id)
+    data = await request.body()
+    if not data or len(data) > settings.recipe_image_max_bytes:
+        return JSONResponse({"error": "invalid_size"}, status_code=413)
+    if not data.startswith(JPEG_MAGIC):
+        return JSONResponse({"error": "jpeg_only"}, status_code=415)
+    count = await db.count_recipe_images_for_owner(uid)
+    if count >= settings.recipe_image_max_per_user:
+        return JSONResponse({"error": "image_quota_exceeded"}, status_code=429)
+    image_id = secrets.token_urlsafe(16)
+    recipe_images.write(image_id, data)
+    try:
+        await db.create_recipe_image(image_id, uid, len(data))
+    except Exception:
+        recipe_images.delete(image_id)
+        raise
+    logger.info(f"📷 recipe-image uploaded id={image_id} owner={uid} bytes={len(data)}")
+    return {"id": image_id, "url": f"{settings.public_base_url}/v1/recipe-image/{image_id}"}
+
+
+@app.get("/v1/recipe-image/{image_id}")
+async def recipe_image(image_id: str):
+    if not RECIPE_IMAGE_ID.fullmatch(image_id):
+        return JSONResponse({"found": False}, status_code=404)
+    if not await db.recipe_image_exists(image_id):
+        return JSONResponse({"found": False}, status_code=404)
+    path = recipe_images.path_for(image_id)
+    if not path.exists():
+        return JSONResponse({"found": False}, status_code=404)
+    return FileResponse(
+        path,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
+
+@app.delete("/v1/recipe-image/{image_id}")
+async def delete_recipe_image(image_id: str, authorization: Optional[str] = Header(None)):
+    uid = verify_bearer(authorization, settings.firebase_project_id)
+    if not RECIPE_IMAGE_ID.fullmatch(image_id):
+        return JSONResponse({"error": "invalid_id"}, status_code=400)
+    deleted = await db.delete_recipe_image(image_id, uid)
+    if deleted:
+        recipe_images.delete(image_id)
+        logger.info(f"🗑️ recipe-image deleted id={image_id} owner={uid}")
+    return {"deleted": deleted}
+
+
+@app.delete("/v1/recipe-image")
+async def delete_owned_recipe_images(authorization: Optional[str] = Header(None)):
+    uid = verify_bearer(authorization, settings.firebase_project_id)
+    ids = await db.delete_recipe_images_for_owner(uid)
+    for image_id in ids:
+        recipe_images.delete(image_id)
+    logger.info(f"🗑️ recipe-images purged owner={uid} count={len(ids)}")
+    return {"deleted": len(ids)}
 
 
 @app.get("/.well-known/apple-app-site-association")

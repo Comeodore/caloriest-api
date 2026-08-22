@@ -38,6 +38,14 @@ CREATE TABLE IF NOT EXISTS recipe_shares (
 );
 CREATE INDEX IF NOT EXISTS idx_recipe_shares_owner ON recipe_shares (owner_uid);
 CREATE INDEX IF NOT EXISTS idx_recipe_shares_expires ON recipe_shares (expires_at);
+
+CREATE TABLE IF NOT EXISTS recipe_images (
+    id          text PRIMARY KEY,
+    owner_uid   text NOT NULL,
+    size_bytes  bigint NOT NULL,
+    created_at  timestamptz DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_recipe_images_owner ON recipe_images (owner_uid);
 """
 
 
@@ -180,3 +188,35 @@ class Database:
         async with self._pool.acquire() as conn:
             result = await conn.execute("DELETE FROM recipe_shares WHERE expires_at < now()")
             return int(result.split()[-1]) if result else 0
+
+    async def create_recipe_image(self, image_id: str, owner_uid: str, size_bytes: int) -> None:
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO recipe_images (id, owner_uid, size_bytes) VALUES ($1, $2, $3)",
+                image_id, owner_uid, size_bytes,
+            )
+
+    async def recipe_image_exists(self, image_id: str) -> bool:
+        async with self._pool.acquire() as conn:
+            return await conn.fetchval("SELECT true FROM recipe_images WHERE id = $1", image_id) or False
+
+    async def count_recipe_images_for_owner(self, owner_uid: str) -> int:
+        async with self._pool.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT count(*) FROM recipe_images WHERE owner_uid = $1", owner_uid
+            )
+
+    async def delete_recipe_image(self, image_id: str, owner_uid: str) -> bool:
+        async with self._pool.acquire() as conn:
+            result = await conn.execute(
+                "DELETE FROM recipe_images WHERE id = $1 AND owner_uid = $2",
+                image_id, owner_uid,
+            )
+            return bool(result) and int(result.split()[-1]) > 0
+
+    async def delete_recipe_images_for_owner(self, owner_uid: str) -> list[str]:
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "DELETE FROM recipe_images WHERE owner_uid = $1 RETURNING id", owner_uid
+            )
+            return [r["id"] for r in rows]

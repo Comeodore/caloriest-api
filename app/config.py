@@ -21,6 +21,9 @@ class Settings(BaseSettings):
 
     public_base_url: str = "https://caloriest-api.comeodore.services"
     image_cache_dir: str = "/data/images"
+    recipe_image_dir: str = "/data/images/recipe"
+    recipe_image_max_bytes: int = 5 * 1024 * 1024
+    recipe_image_max_per_user: int = 500
 
     admin_token: str = ""
     firebase_project_id: str = "caloriest-febf1"
