@@ -9,6 +9,7 @@ ATWATER_TOLERANCE = 0.25
 ABSOLUTE_SLACK_KCAL = 15.0
 KJ_PER_KCAL = 4.184
 MAX_KCAL = 900.0
+MAX_MACROS_G = 101.5  # in 100 g of a product, when each of the three is rounded up to a whole gram
 
 ALCOHOL_KCAL = 7.0
 ALCOHOL_DENSITY = 0.789
@@ -65,6 +66,10 @@ def _between(kcal: float, low: float, high: float, slack: float = ABSOLUTE_SLACK
     return low - max(ATWATER_TOLERANCE * low, slack) <= kcal <= high + max(ATWATER_TOLERANCE * high, slack)
 
 
+def fit_in_100_g(*macros: Optional[float]) -> bool:
+    return sum(grams or 0.0 for grams in macros) <= MAX_MACROS_G
+
+
 def macros_consistent(
     kcal: Optional[float],
     protein: Optional[float],
@@ -73,11 +78,13 @@ def macros_consistent(
     alcohol: float = 0.0,
     alcohol_up_to: float = 0.0,
 ) -> Tuple[bool, Optional[float]]:
-    """Whether the energy is that of the macros. `alcohol` is a known content in g, `alcohol_up_to` a possible one."""
+    """Whether the macros fit in 100 g and the energy is theirs. `alcohol` is a known content in g, `alcohol_up_to` a
+    possible one."""
     if kcal is None or protein is None or fat is None or carbs is None:
         return True, None
     expected = atwater_kcal(protein, fat, carbs) + ALCOHOL_KCAL * alcohol
-    return _between(kcal, expected, expected + ALCOHOL_KCAL * alcohol_up_to), round(expected, 1)
+    ok = fit_in_100_g(protein, fat, carbs) and _between(kcal, expected, expected + ALCOHOL_KCAL * alcohol_up_to)
+    return ok, round(expected, 1)
 
 
 def usable_label(per100: dict, name: Optional[str]) -> dict:
@@ -92,10 +99,11 @@ def usable_label(per100: dict, name: Optional[str]) -> dict:
         return per100
     protein, fat, carbs = (per100.get(key) for key in _MACRO_RULES)
     low = atwater_kcal(protein or 0.0, fat or 0.0, 0.0)
+    possible = fit_in_100_g(protein, fat, carbs)
     if None in (protein, fat, carbs):
-        if kcal <= MAX_KCAL and _between(kcal, low, math.inf):
+        if possible and kcal <= MAX_KCAL and _between(kcal, low, math.inf):
             return per100
-    else:
+    elif possible:
         full = atwater_kcal(protein, fat, carbs)
         high = full + ALCOHOL_KCAL * alcohol_limit(name)
         if _between(kcal, low, high):

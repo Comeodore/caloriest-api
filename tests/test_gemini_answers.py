@@ -63,6 +63,24 @@ class TestMemory:
         assert ask(api, "сирники").json()["cached"] is True
 
 
+    def test_a_stored_answer_that_cannot_be_true_is_asked_again(self, api, db, gemini):
+        gemini.answers["сушки"] = answer("Сушки", 380, 11, 2, 77)
+        ask(api, "сушки")
+        db.products[db.aliases["сушки"]["slug"]].update(kcal=421, protein=11, fat=13, carbs=79)
+
+        assert ask(api, "сушки").json()["per100g"]["kcal"] == 380
+        assert ask(api, "сушки").json()["cached"] is True
+        assert len(gemini.calls) == 2
+
+    def test_a_stored_drink_is_kept_when_its_name_does_not_tell_the_alcohol(self, api, db, gemini):
+        gemini.answers["stella"] = answer("Пиво Stella", 43, 0.3, 0, 3.2, is_liquid=True)
+        ask(api, "stella")
+        db.products[db.aliases["stella"]["slug"]].update(name="Stella Artois")
+
+        assert ask(api, "stella").json()["cached"] is True
+        assert len(gemini.calls) == 1
+
+
 class TestOneCall:
     def test_equal_questions_in_flight_share_it(self, api, gemini):
         gemini.answers["борщ"] = gemini.answers["Борщ"] = answer("Борщ")

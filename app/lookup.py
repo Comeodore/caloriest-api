@@ -156,6 +156,16 @@ def _is_servable(row: Optional[dict], shops: list) -> bool:
     return None not in numbers.values() and usable_label(numbers, row.get("name")) == numbers
 
 
+def _is_possible(row: dict) -> bool:
+    """Whether a stored answer of Gemini has every number, and they can be true.
+
+    Energy above the macros passes: the name in the row may not tell that the product has alcohol, and an answer that
+    was good enough to be stored must not be asked for again each time.
+    """
+    numbers = {key: row.get(key) for key in MACROS}
+    return None not in numbers.values() and macros_consistent(**numbers, alcohol_up_to=math.inf)[0]
+
+
 def _miss(body: dict, asked: int, failed: int) -> Tuple[int, dict]:
     """Not found, as firm as the sources that answered make it."""
     if failed and failed == asked:
@@ -288,7 +298,7 @@ class Lookup:
         if not alias["found"]:
             return self._alias_fresh(alias), None
         row = await self._db(self.db.get_product(alias["slug"]))
-        if not row or not row.get("name") or None in (row.get(number) for number in MACROS):
+        if not row or not row.get("name") or not _is_possible(row):
             return False, None
         return True, row
 

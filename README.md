@@ -23,7 +23,8 @@ brand and name is one product.
 Two rules shape the answers:
 
 - **Wrong numbers are worse than none.** Energy has to fit the macronutrients (`app/nutrition.py`), with room
-  for alcohol, fibre and sweeteners. A product whose numbers do not add up counts as one without numbers.
+  for alcohol, fibre and sweeteners, and 100 g of a product cannot hold more than 100 g of them. A product whose
+  numbers do not add up counts as one without numbers. A stored answer of Gemini is checked again before it is served.
 - **"Not found" and "did not answer" are different.** A late or failed source never becomes "not found":
   the answer says `partial: true`, or 503 when no source answered, and nothing is remembered.
 

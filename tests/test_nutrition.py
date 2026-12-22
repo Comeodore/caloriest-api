@@ -70,6 +70,15 @@ def test_a_label_that_does_not_add_up_has_no_numbers(kcal, protein, fat, carbs, 
     assert nutrition.usable_label(values, name) == dict.fromkeys(values)
 
 
+def test_macros_weigh_no_more_than_the_product():
+    assert label(632, 12.1, 25.5, 88.6, "Багет") is None
+    assert label(2644, 12.1, 25.5, 88.6, "Багет") is None
+    assert label(884, None, 100, 5, "Олія") is None
+    assert label(899, 0, 99.9, 0, "Олія") == 899
+    assert label(400, 1, 0.5, 100, "Цукор") == 400
+    assert nutrition.macros_consistent(421, 11, 13, 79)[0] is False
+
+
 def test_kilojoules_in_the_kcal_field_are_converted():
     assert label(1799, 7, 15, 66, "Печиво") == pytest.approx(430, abs=0.1)
     assert label(63, 0.7, 0.1, 2.9, "Огірок") == pytest.approx(15.1, abs=0.1)
