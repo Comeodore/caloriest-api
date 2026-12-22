@@ -15,6 +15,8 @@ def label(kcal, protein, fat, carbs, name=None):
     ("Вино червоне сухе", "wine"), ("Шампанське України брют", "wine"), ("Red wine", "wine"),
     ("Горілка Хортиця", "spirit"), ("Коньяк Шустов", "spirit"), ("Віскі Jameson", "spirit"), ("Лікер Baileys", "spirit"),
     ("Ром Captain Morgan", "spirit"), ("Джин Beefeater", "spirit"), ("Текіла Olmeca", "spirit"), ("Vodka", "spirit"),
+    ("Напій алкогольний Shake", "spirit"), ("Напиток алкогольный", "spirit"), ("Напій спиртний Becherovka", "spirit"),
+    ("Аперитив Aperol", "wine"), ("Напій слабоалкогольний Revo", "beer"), ("Сидр алкогольний", "beer"),
 ])
 def test_alcohol_is_read_from_the_name(name, strongest):
     beer, wine, spirit = (nutrition.alcohol_limit(n) for n in ("пиво", "вино", "горілка"))
@@ -25,6 +27,7 @@ def test_alcohol_is_read_from_the_name(name, strongest):
 @pytest.mark.parametrize("name", [
     None, "", "Виноград білий", "Оцет винний", "Red wine vinegar", "Ромашка", "Ромова баба", "Джинджер ель безалкогольний",
     "Пиво безалкогольне", "Пиво Heineken 0,0", "Non-alcoholic beer", "Ginger", "Печиво", "Вафлі", "Сік",
+    "Напій безалкогольний", "Напиток безалкогольный", "Аперитив безалкогольний Crodino", "Спирулина", "Оцет спиртовий",
 ])
 def test_what_is_not_alcohol(name):
     assert nutrition.alcohol_limit(name) == 0

@@ -28,8 +28,9 @@ _ALCOHOL_NAMES = (
         r"\b(горілка|водка|коньяк|бренді|бренди|віскі|виски|лікер|ликер|ром|джин|текіла|текила|настоянка|настойка"
         r"|vodka|cognac|brandy|whisky|whiskey|liqueur|rum|gin|tequila)\b", re.IGNORECASE)),
     (22.0, re.compile(
-        r"\b(вино|шампанське|шампанское|просекко|вермут|wine|champagne|prosecco|vermouth)\b", re.IGNORECASE)),
+        r"\b(вино|шампанське|шампанское|просекко|вермут|wine|champagne|prosecco|vermouth|аперитив\w*)\b", re.IGNORECASE)),
     (14.0, re.compile(r"\b(пиво|сидр|слабоалкогольн\w*|beer|lager|cider)\b", re.IGNORECASE)),
+    (60.0, re.compile(r"\b(алкогольн|спиртн)", re.IGNORECASE)),  # any drink, when nothing above says which
 )
 _NOT_ALCOHOL = re.compile(
     r"безалкогольн|без алкоголю|без алкоголя|non[- ]?alcoholic|alcohol[- ]?free|\b0[.,]0\b|оцет|уксус|vinegar",
