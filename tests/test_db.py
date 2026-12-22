@@ -93,3 +93,11 @@ def test_a_product_is_found_by_any_of_its_barcodes():
         return kept["barcodes"] == codes, [[row["slug"] for row in rows] for rows in found]
 
     assert with_database(scenario) == (True, [["silpo:1"], ["silpo:1"], []])
+
+
+def test_the_pack_size_is_kept():
+    async def scenario(db):
+        await db.upsert_product("zakaz:1", "Сік", None, 45, 0, 0, 11, source="zakaz", package_g=500)
+        return await db.upsert_product("zakaz:1", "Сік", None, 45, 0, 0, 11, source="zakaz")
+
+    assert with_database(scenario)["package_g"] == 500

@@ -55,7 +55,7 @@ class FakeDatabase:
     """The methods of app.db.Database, in memory. `down = True` makes every call fail like an outage."""
 
     FIELDS = ("name", "brand", "kcal", "protein", "fat", "carbs", "barcode", "is_liquid", "unit", "source",
-              "default_serving_g", "serving_name", "emoji", "image_url", "barcodes")
+              "default_serving_g", "serving_name", "emoji", "image_url", "barcodes", "package_g")
 
     def __init__(self):
         self.down = False

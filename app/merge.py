@@ -22,6 +22,7 @@ def _unify(item: dict) -> dict:
         "kcal100": item["per100g"].get("kcal"),
         "isLiquid": item.get("isLiquid"),
         "packSize": item.get("packSize"),
+        "byWeight": item.get("byWeight"),
         "per100g": item["per100g"],
         "barcodes": [code for code in codes if code],
         "weight": item.get("weight"),

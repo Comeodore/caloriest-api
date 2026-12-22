@@ -21,13 +21,14 @@ from app.firestore_client import FirestoreClient
 from app.gemini import GeminiClient
 from app.image_backfill import ImageBackfiller
 from app.images import JPEG_MAGIC, MEDIA_TYPES, ImageStore, RecipeImageStore
-from app.lookup import Lookup
+from app.lookup import Lookup, for_contract
 from app.off import OpenFoodFactsClient
 from app.silpo import SilpoClient
 from app.zakaz import ZakazClient
 
 SHARE_TTL_DAYS = 30
 MAX_SHARE_DISHES = 15
+NEW_CONTRACT = re.compile(r"[2-9]|[1-9][0-9]{1,3}")
 RECIPE_IMAGE_ID = re.compile(r"[A-Za-z0-9_-]{16,64}")
 APPLE_APP_SITE_ASSOCIATION = {
     "applinks": {
@@ -179,29 +180,36 @@ async def status():
     return {"service": "caloriest-api", "db": await db.count()}
 
 
-def _reply(answer: Tuple[int, dict]) -> JSONResponse:
+async def contract(x_caloriest_contract: Optional[str] = Header(None)) -> int:
+    """The API contract the app was built for. Apps installed before contract 2 send no header."""
+    return 2 if NEW_CONTRACT.fullmatch(x_caloriest_contract or "") else 1
+
+
+def _reply(answer: Tuple[int, dict], contract: int) -> JSONResponse:
     status_code, body = answer
-    return JSONResponse(body, status_code=status_code)
+    return JSONResponse(for_contract(contract, body), status_code=status_code)
 
 
 @app.get("/v1/search", dependencies=[Depends(require_auth)])
-async def search(background: BackgroundTasks, q: str = Query(..., min_length=1), page: int = 0):
-    return _reply(await lookup.search(q, page, after_reply=background.add_task))
+async def search(
+    background: BackgroundTasks, q: str = Query(..., min_length=1), page: int = 0, contract: int = Depends(contract)
+):
+    return _reply(await lookup.search(q, page, after_reply=background.add_task), contract)
 
 
 @app.get("/v1/product", dependencies=[Depends(require_auth)])
-async def product(slug: str):
-    return _reply(await lookup.product(slug))
+async def product(slug: str, contract: int = Depends(contract)):
+    return _reply(await lookup.product(slug), contract)
 
 
 @app.get("/v1/barcode/{ean}", dependencies=[Depends(require_auth)])
-async def barcode(ean: str):
-    return _reply(await lookup.barcode(ean))
+async def barcode(ean: str, contract: int = Depends(contract)):
+    return _reply(await lookup.barcode(ean), contract)
 
 
 @app.get("/v1/ai", dependencies=[Depends(require_auth)])
-async def ai_lookup(q: str = Query(..., min_length=1), refresh: bool = False):
-    return _reply(await lookup.ai(q, refresh))
+async def ai_lookup(q: str = Query(..., min_length=1), refresh: bool = False, contract: int = Depends(contract)):
+    return _reply(await lookup.ai(q, refresh), contract)
 
 
 @app.get("/v1/image/{slug}")

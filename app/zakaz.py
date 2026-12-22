@@ -92,6 +92,7 @@ def _map_product(item: dict, store_id: str) -> Optional[dict]:
         "isLiquid": _is_liquid(item),
         "weight": _num(item.get("weight")),
         "packSize": _num(item.get("volume")) or _num(item.get("weight")),
+        "byWeight": (item.get("unit") or "").strip().lower() in ("кг", "kg"),
         "country": (item.get("country") or None),
         "hasEnergy": label["kcal"] is not None,
         "hasNutrition": all(per100[k] is not None for k in ("kcal", "protein", "fat", "carbs")),

@@ -59,10 +59,16 @@ def _default_serving(is_liquid, pack_size) -> Optional[float]:
     return pack_size if pack_size <= limit else None
 
 
+def _package(product: dict) -> Optional[float]:
+    """The size of the pack in g or ml. Goods sold by weight have none."""
+    return None if product.get("byWeight") else product.get("packSize") or None
+
+
 def _search_item(u: dict) -> dict:
     per100g = u.get("per100g") or {}
     return {
         "slug": u["slug"],
+        "barcode": next(filter(str.isdigit, u["barcodes"]), None),
         "name": u["name"],
         "brand": u["brand"],
         "kcal100": u["kcal100"],
@@ -71,10 +77,21 @@ def _search_item(u: dict) -> dict:
         "carbs100": per100g.get("carbs"),
         "isLiquid": u["isLiquid"],
         "unit": _unit_for(u["isLiquid"]),
+        "packageG": _package(u),
         "defaultServingG": _default_serving(u["isLiquid"], u.get("packSize")),
         "source": u["source"],
         "imageURL": u.get("imageURL"),
     }
+
+
+def for_contract(contract: int, body: dict) -> dict:
+    """An installed app (contract 1) reads the size of a small pack as the serving. Since contract 2 the size is in
+    packageG, and a serving is a real one: only Gemini knows those."""
+    if contract >= 2:
+        for product in body.get("items", [body]):
+            if "defaultServingG" in product and product["source"] != "gemini":
+                product["defaultServingG"] = None
+    return body
 
 
 def _slug_for(mapped: dict) -> str:
@@ -98,6 +115,7 @@ def _product_row(mapped: dict, code: Optional[str]) -> dict:
         "is_liquid": liq,
         "unit": _unit_for(liq),
         "source": mapped["provenance"],
+        "package_g": _package(mapped),
         "default_serving_g": _default_serving(liq, mapped.get("packSize")),
         "image_url": mapped.get("imageLargeURL") or mapped.get("imageURL"),
     }
@@ -197,6 +215,7 @@ def _gemini_row(data: dict, code: Optional[str], known: dict, name: Optional[str
         "is_liquid": is_liquid,
         "unit": _unit_for(is_liquid),
         "source": "gemini",
+        "package_g": _package(known),
         "default_serving_g": _num(data.get("serving_g")) or None,
         "serving_name": _text(data.get("serving_name")),
         "emoji": _text(data.get("emoji")),
@@ -232,6 +251,7 @@ class Lookup:
             "brand": row.get("brand"),
             "isLiquid": _coerce_is_liquid(row.get("is_liquid"), row.get("unit")),
             "unit": row.get("unit"),
+            "packageG": row.get("package_g"),
             "defaultServingG": row.get("default_serving_g"),
             "servingName": row.get("serving_name"),
             "emoji": row.get("emoji"),

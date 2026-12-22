@@ -65,6 +65,7 @@ class Database:
             await conn.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS emoji text")
             await conn.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS image_url text")
             await conn.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS barcodes text[]")
+            await conn.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS package_g double precision")
         logger.info("✅ DB connected + schema ready")
 
     async def close(self) -> None:
@@ -120,12 +121,13 @@ class Database:
         emoji: Optional[str] = None,
         image_url: Optional[str] = None,
         barcodes: Optional[list[str]] = None,
+        package_g: Optional[float] = None,
     ) -> dict:
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                INSERT INTO products (slug, name, brand, kcal, protein, fat, carbs, barcode, is_liquid, unit, source, default_serving_g, serving_name, emoji, image_url, barcodes, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, 'unknown'), $12, $13, $14, $15, $16, now())
+                INSERT INTO products (slug, name, brand, kcal, protein, fat, carbs, barcode, is_liquid, unit, source, default_serving_g, serving_name, emoji, image_url, barcodes, package_g, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, 'unknown'), $12, $13, $14, $15, $16, $17, now())
                 ON CONFLICT (slug) DO UPDATE SET
                     name      = COALESCE(EXCLUDED.name, products.name),
                     brand     = COALESCE(EXCLUDED.brand, products.brand),
@@ -142,10 +144,11 @@ class Database:
                     emoji             = COALESCE(EXCLUDED.emoji, products.emoji),
                     image_url         = COALESCE(EXCLUDED.image_url, products.image_url),
                     barcodes          = COALESCE(EXCLUDED.barcodes, products.barcodes),
+                    package_g         = COALESCE(EXCLUDED.package_g, products.package_g),
                     updated_at = now()
                 RETURNING *
                 """,
-                slug, name, brand, kcal, protein, fat, carbs, barcode, is_liquid, unit, source, default_serving_g, serving_name, emoji, image_url, barcodes,
+                slug, name, brand, kcal, protein, fat, carbs, barcode, is_liquid, unit, source, default_serving_g, serving_name, emoji, image_url, barcodes, package_g,
             )
             return dict(row)
 
