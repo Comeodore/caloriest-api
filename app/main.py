@@ -13,7 +13,7 @@ from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
-from app.auth import verify_bearer, verify_request_auth
+from app.auth import admin_token_matches, verify_bearer, verify_request_auth
 from app.config import get_settings
 from app.db import Database
 from app.emoji_backfill import EmojiBackfiller
@@ -160,18 +160,20 @@ def require_auth(
     verify_request_auth(authorization, x_admin_token, settings.firebase_project_id, settings.admin_token)
 
 
-@app.get("/openapi.json", include_in_schema=False)
-async def openapi_schema(token: Optional[str] = Query(None)):
-    if not _check_admin(token):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+def require_admin(x_admin_token: Optional[str] = Header(None)) -> None:
+    if not admin_token_matches(x_admin_token, settings.admin_token):
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+
+@app.get("/openapi.json", include_in_schema=False, dependencies=[Depends(require_admin)])
+async def openapi_schema():
     return app.openapi()
 
 
-@app.get("/docs", include_in_schema=False)
-async def swagger_docs(token: Optional[str] = Query(None)):
-    if not _check_admin(token):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
-    return get_swagger_ui_html(openapi_url=f"/openapi.json?token={token}", title="Caloriest API")
+@app.get("/docs", include_in_schema=False, dependencies=[Depends(require_admin)])
+async def swagger_docs():
+    """A page to save and open: a browser cannot send the header, so the schema comes with the page."""
+    return get_swagger_ui_html(openapi_url="", title="Caloriest API", swagger_ui_parameters={"spec": app.openapi()})
 
 
 @app.get("/healthz")
@@ -236,19 +238,8 @@ async def product_image(slug: str):
     )
 
 
-def _check_admin(token: Optional[str]) -> bool:
-    return bool(settings.admin_token) and token == settings.admin_token
-
-
-@app.post("/v1/backfill/emoji")
-async def force_emoji_backfill(
-    background: BackgroundTasks,
-    x_admin_token: Optional[str] = Header(None),
-    force: bool = False,
-    delay: float = 0,
-):
-    if not _check_admin(x_admin_token):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+@app.post("/v1/backfill/emoji", dependencies=[Depends(require_admin)])
+async def force_emoji_backfill(background: BackgroundTasks, force: bool = False, delay: float = 0):
     if backfiller.running:
         return JSONResponse({"status": "already_running"}, status_code=409)
     if not firestore_client.enabled:
@@ -258,10 +249,8 @@ async def force_emoji_backfill(
     return {"status": "started", "force": force, "delay": delay or None}
 
 
-@app.post("/v1/backfill/images")
-async def force_image_backfill(background: BackgroundTasks, x_admin_token: Optional[str] = Header(None)):
-    if not _check_admin(x_admin_token):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+@app.post("/v1/backfill/images", dependencies=[Depends(require_admin)])
+async def force_image_backfill(background: BackgroundTasks):
     if image_backfiller.running:
         return JSONResponse({"status": "already_running"}, status_code=409)
     if not firestore_client.enabled:
@@ -271,10 +260,8 @@ async def force_image_backfill(background: BackgroundTasks, x_admin_token: Optio
     return {"status": "started"}
 
 
-@app.get("/v1/backfill/images/status")
-async def image_backfill_status(x_admin_token: Optional[str] = Header(None)):
-    if not _check_admin(x_admin_token):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+@app.get("/v1/backfill/images/status", dependencies=[Depends(require_admin)])
+async def image_backfill_status():
     return {
         "running": image_backfiller.running,
         "firestore_enabled": firestore_client.enabled,
@@ -282,10 +269,8 @@ async def image_backfill_status(x_admin_token: Optional[str] = Header(None)):
     }
 
 
-@app.get("/v1/backfill/emoji/status")
-async def emoji_backfill_status(x_admin_token: Optional[str] = Header(None)):
-    if not _check_admin(x_admin_token):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+@app.get("/v1/backfill/emoji/status", dependencies=[Depends(require_admin)])
+async def emoji_backfill_status():
     return {
         "running": backfiller.running,
         "firestore_enabled": firestore_client.enabled,
