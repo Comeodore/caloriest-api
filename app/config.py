@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     silpo_max_concurrent_detail: int = 5
 
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     gemini_neg_cache_days: int = 1
 
     public_base_url: str = "https://caloriest-api.comeodore.services"
