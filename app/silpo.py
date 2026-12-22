@@ -5,7 +5,7 @@ from typing import Optional
 
 import httpx
 
-from app.nutrition import resolve_zero_macro
+from app.nutrition import resolve_zero_macro, usable_label
 
 logger = logging.getLogger(__name__)
 
@@ -143,21 +143,23 @@ class SilpoClient:
             except Exception as e:
                 logger.warning(f"⚠️ silpo detail {product_id} error: {e}")
                 return None
-        per100 = _parse_nutrient(detail)
-        derived = resolve_zero_macro(per100)
+        name = (detail.get("title") or "").strip() or None
+        label = _parse_nutrient(detail)
+        derived = resolve_zero_macro(label)
+        per100 = usable_label(label, name)
         return {
             "provenance": "silpo",
             "id": product_id,
             "slug": detail.get("slug"),
             "ext": detail.get("externalProductId"),
-            "name": (detail.get("title") or "").strip() or None,
+            "name": name,
             "brand": (detail.get("brandTitle") or "").strip() or None,
             "country": (detail.get("countryOfOrigin") or None),
             "displayRatio": detail.get("displayRatio"),
             "isLiquid": _is_liquid(detail.get("displayRatio")),
             "packSize": _pack_size(detail.get("displayRatio")),
             "per100g": per100,
-            "hasEnergy": per100["kcal"] is not None,
+            "hasEnergy": label["kcal"] is not None,
             "hasNutrition": all(per100[k] is not None for k in ("kcal", "protein", "fat", "carbs")),
             "macrosDerived": derived,
             "imageURL": _image_url(detail),

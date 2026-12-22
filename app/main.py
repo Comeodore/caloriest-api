@@ -22,7 +22,7 @@ from app.gemini import GeminiClient, make_slug
 from app.image_backfill import ImageBackfiller
 from app.images import JPEG_MAGIC, MEDIA_TYPES, ImageStore, RecipeImageStore
 from app.merge import merge_results
-from app.nutrition import macros_consistent, resolve_zero_macro
+from app.nutrition import alcohol_limit, macros_consistent, resolve_zero_macro
 from app.off import OpenFoodFactsClient
 from app.silpo import SilpoClient
 from app.text import strip_brand_from_name, strip_pack_size
@@ -288,7 +288,11 @@ def _payload_from_mapped(mapped: dict, barcode: Optional[str] = None) -> dict:
 
 def _mapped_consistent(mapped: dict, label: str) -> bool:
     p = mapped["per100g"]
-    ok, expected = macros_consistent(p.get("kcal"), p.get("protein"), p.get("fat"), p.get("carbs"))
+    alcohol = mapped.get("alcohol") or 0.0
+    ok, expected = macros_consistent(
+        p.get("kcal"), p.get("protein"), p.get("fat"), p.get("carbs"),
+        alcohol=alcohol, alcohol_up_to=0.0 if alcohol else alcohol_limit(mapped.get("name")),
+    )
     if not ok:
         logger.warning(
             f"⚠️ atwater gate: {label} '{mapped.get('name')}' kcal={p.get('kcal')} vs expected≈{expected} — inconsistent"
@@ -328,7 +332,8 @@ def _gemini_data_usable(data: dict, label: str) -> bool:
     if not data.get("found") or _num(data.get("calories")) is None:
         return False
     ok, expected = macros_consistent(
-        _num(data.get("calories")), _num(data.get("protein")), _num(data.get("fat")), _num(data.get("carbs"))
+        _num(data.get("calories")), _num(data.get("protein")), _num(data.get("fat")), _num(data.get("carbs")),
+        alcohol_up_to=alcohol_limit(data.get("product_name")),
     )
     if not ok:
         logger.warning(
@@ -453,7 +458,6 @@ async def product(slug: str):
         ean = slug.split(":", 1)[1]
         mapped = await zakaz.barcode(ean)
         if mapped:
-            _mapped_consistent(mapped, "zakaz")
             await _persist_selected(mapped)
             return _payload_from_mapped(mapped)
         mapped = await off.barcode(ean)
@@ -482,7 +486,6 @@ async def barcode(ean: str):
     ean = gtin14(ean)
     mapped = await zakaz.barcode(ean)
     if mapped:
-        _mapped_consistent(mapped, "zakaz")
         await _persist_selected(mapped, barcode=ean)
         return _payload_from_mapped(mapped, barcode=ean)
     mapped = await off.barcode(ean)

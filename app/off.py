@@ -3,7 +3,7 @@ from typing import Optional
 
 import httpx
 
-from app.nutrition import resolve_zero_macro
+from app.nutrition import KJ_PER_KCAL, alcohol_grams, resolve_zero_macro
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +48,7 @@ class OpenFoodFactsClient:
             kj = _num(nutriments.get("energy-kj_100g"))
             if kj is None:
                 kj = _num(nutriments.get("energy_100g"))
-            kcal = round(kj / 4.184, 1) if kj is not None else None
+            kcal = round(kj / KJ_PER_KCAL, 1) if kj is not None else None
         if kcal is None:
             logger.info(f"🌍 OFF barcode {ean} has no per-100g energy -> miss")
             return None
@@ -59,7 +59,8 @@ class OpenFoodFactsClient:
             "fat": _num(nutriments.get("fat_100g")),
             "carbs": _num(nutriments.get("carbohydrates_100g")),
         }
-        derived = resolve_zero_macro(per100)
+        alcohol = alcohol_grams(_num(nutriments.get("alcohol_100g")) or 0.0)
+        derived = resolve_zero_macro(per100, alcohol)
 
         per_unit = (product.get("nutrition_data_per") or "").strip().lower()
         is_liquid = True if per_unit == "100ml" else (False if per_unit == "100g" else None)
@@ -71,6 +72,7 @@ class OpenFoodFactsClient:
             "name": (product.get("product_name") or "").strip() or None,
             "brand": brand,
             "per100g": per100,
+            "alcohol": alcohol,
             "isLiquid": is_liquid,
             "hasEnergy": True,
             "hasNutrition": all(per100[k] is not None for k in ("kcal", "protein", "fat", "carbs")),
