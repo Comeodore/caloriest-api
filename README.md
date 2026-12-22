@@ -1,53 +1,93 @@
 # caloriest-api
 
-Food-data proxy for the Caloriest iOS app. FastAPI, deployed on the mini-PC behind
-`caloriest-api.comeodore.services` (Cloudflare TLS). Firestore stays the system of
-record for user data; this service is read-only food data + recipe-share tokens.
+The backend of the Caloriest iOS app: it finds foods and their nutrition, and keeps shared recipes and
+recipe photos. FastAPI and Postgres in one container behind Cloudflare. The app's own data (diary, foods,
+recipes, weights) lives in Firestore; this service only touches it in the nightly emoji job and when an
+account is deleted.
 
-## Sources (rev 2.0 — 2026-07)
+## Sources
 
-- **zakaz.ua** (`stores-api.zakaz.ua`) — branded/packaged products, nutrition inline,
-  real EAN barcodes. Primary for search and barcodes. `app/zakaz.py`.
-- **Silpo** (`sf-ecom-api.silpo.ua`) — complements zakaz with Silpo own-brand goods.
-  Text search only (no EAN); nutrition via per-product detail (N+1, enriched for
-  top-K at search time). `app/silpo.py`.
-- **VARUS** (`varus.ua`) — packaged, own-brand and weighed goods, found by name, barcode
-  or article. Only for apps that send `X-Caloriest-Contract: 2`: older ones cannot read the
-  source, so they never get it, stored products included. `app/varus.py`.
-- **Gemini** (`app/gemini.py`) — Google-Search-grounded fallback for anything the
-  retailers miss (incl. barcode fallback) + serving/emoji enrichment.
-- **TK** (`tablycjakalorijnosti.com.ua) — REMOVED in rev 2.0. Homemade/cooked food is
-  handled by the app's Recipes feature or by Gemini.
+| Source | Used for | Slug | Code |
+|---|---|---|---|
+| zakaz.ua | search in one store, barcodes in six chains | `zakaz:<ean>` | `app/zakaz.py` |
+| Silpo | search; its barcodes are remembered, so its goods can be scanned later | `silpo:<id>` | `app/silpo.py` |
+| VARUS | search, barcodes; only for contract 2 | `varus:<sku>` | `app/varus.py` |
+| Open Food Facts | barcodes, mostly imported goods | `off:<ean>` | `app/off.py` |
+| Gemini with Google Search | whatever the others do not have | `gemini-<name>` | `app/gemini.py` |
 
-## Endpoints (`/v1`, all require `Authorization: Bearer <Firebase ID token>` or `X-Admin-Token`)
+A scan goes through zakaz, VARUS, the shop products already stored, Open Food Facts and Gemini, in this
+order. A shop that knows the product but not its nutrition passes the name on, and Gemini is asked by name.
+`app/lookup.py` holds the whole order, `app/merge.py` joins search results: the same barcode or the same
+brand and name is one product.
 
-- `GET /v1/search?q=&page=` — parallel zakaz + Silpo + VARUS fan-out, deduped (see `app/merge.py`).
-  Items carry a provenance slug: `zakaz:<ean>` / `silpo:<id>` / `varus:<sku>`. Search persists nothing —
-  a product lands in Postgres only when picked (`/v1/product`) or scanned (`/v1/barcode`).
-- `GET /v1/product?slug=` — routes by slug prefix; live retailer fetch, persists the pick.
-- `GET /v1/barcode/{ean}` — zakaz store fan-out → VARUS → stored products → Open Food Facts → Gemini fallback → `404 {found:false}`.
-- `GET /v1/ai?q=` — Gemini grounded lookup, cached (`gemini_queries` alias).
-- `POST/GET/DELETE /v1/recipe-share[/{token}]` — recipe sharing (Postgres, 30-day TTL).
-- `POST/GET/DELETE /v1/recipe-image[/{id}]` — recipe photos; `POST /v1/recipe-image/{id}/copy` keeps a copy for the caller.
-- `DELETE /v1/account` — everything of the caller: Firestore, photos, shares. Bearer only, signed in within 10 minutes.
-- `GET /.well-known/apple-app-site-association`, `GET /r/{token}` — Universal Links.
+Two rules shape the answers:
 
-## Dedupe
+- **Wrong numbers are worse than none.** Energy has to fit the macronutrients (`app/nutrition.py`), with room
+  for alcohol, fibre and sweeteners. A product whose numbers do not add up counts as one without numbers.
+- **"Not found" and "did not answer" are different.** A late or failed source never becomes "not found":
+  the answer says `partial: true`, or 503 when no source answered, and nothing is remembered.
 
-Same product across the shops (e.g. Schweppes) is collapsed by barcode or by a normalised
-`brand + name` key with packaging tokens stripped (`app/text.dedup_key`). On conflict zakaz
-wins, then Silpo, then VARUS; items only one shop has (own brands) are kept.
+The retailers' APIs are the ones their own sites use. They can change without notice. Ask them only when a
+user searches or scans.
+
+## Contract
+
+An app that sends `X-Caloriest-Contract: 2` gets VARUS products, and a `defaultServingG` only when it is a
+real serving. Without the header the answers are those that apps released before December 2026 can read: they
+fail on an unknown `source`, so VARUS is not even asked for them. New fields are added for both.
+
+## Routes
+
+Food lookups need `Authorization: Bearer <Firebase ID token>` or `X-Admin-Token`.
+
+| Route | Answer |
+|---|---|
+| `GET /v1/search?q=&page=` | products by name; pages count from 0 |
+| `GET /v1/product?slug=` | one product, fresh from its shop, or the stored one if the shop does not answer |
+| `GET /v1/barcode/{code}` | the product behind a barcode or a Novus scale label |
+| `GET /v1/ai?q=&refresh=` | Gemini by name; answers are kept, `refresh=true` asks again |
+| `GET /v1/image/{slug}` | product photo, public, kept on disk |
+
+User data needs the bearer token of its owner; reading a shared recipe or a photo needs only its address.
+
+| Route | Answer |
+|---|---|
+| `POST /v1/recipe-share`, `GET /v1/recipe-share/{token}`, `DELETE /v1/recipe-share` | recipes shared for 30 days |
+| `POST /v1/recipe-image`, `GET`/`DELETE /v1/recipe-image/{id}`, `DELETE /v1/recipe-image` | recipe photos, JPEG, 5 MB, 500 per user |
+| `POST /v1/recipe-image/{id}/copy` | the caller's own copy of a photo, for an imported recipe |
+| `DELETE /v1/account` | deletes everything of the caller: Firestore, photos, shares; needs a sign-in from the last 10 minutes |
+
+Errors are JSON with a stable `error` or `reason`: `unauthorized`, `reauth_required`, `rate_limited`
+(with `Retry-After`), `sources_unavailable`, `unavailable`, `timeout`, `invalid_payload`, `payload_too_large`,
+`no_macros` (with the name and what else is known).
+
+Others: `GET /healthz` (503 when the database does not answer), `GET /v1/status`, the universal links
+(`/.well-known/apple-app-site-association`, `/r/{token}`), and with the `X-Admin-Token` header
+`/docs`, `/openapi.json`, `/v1/backfill/emoji`, `/v1/backfill/images` and their `/status`.
+
+The emoji job runs by itself once a night between 02:00 and 06:00 Kyiv time. The image job runs only by hand.
+
+## Development
+
+    ./test.sh                          # everything, in Docker with a throwaway Postgres
+    ./test.sh tests/test_lookups.py    # arguments go to pytest
+    tests/deploy_test.sh               # deploy.sh against the local Docker
+
+Tests never reach the network: retailers, Firebase and Gemini are faked, and an undescribed request fails
+the test. `requirements.txt` lists the direct dependencies, `requirements.lock` every installed version; the
+image installs the lock file.
 
 ## Deploy
 
-    ./deploy.sh          # rsync + docker build + recreate container 'caloriest-api'
+    HOST=user@server ./deploy.sh                   # the committed HEAD
+    HOST=user@server ./deploy.sh images            # what can be started again
+    HOST=user@server ./deploy.sh rollback [tag]    # the previous image, or the named one
 
-Deploys to `/root/caloriest-api` on the mini-PC (`.env` + `firebase-adc.json` live there,
-excluded from rsync + git), tags the previous image `:prev` for rollback, and preserves
-the published host port (`9995→9999`). Rollback: `docker tag caloriest-api:prev caloriest-api:latest` then re-run.
+The new image first answers `/healthz` beside the running container and is swapped in only then. If it fails
+after the swap, the old container comes back by itself. A rollback does not undo schema changes, which is why
+they only ever add. `.env` and `firebase-adc.json` stay on the server and are never copied.
 
-## Config (`.env`)
+## Settings (`.env`)
 
-`DATABASE_URL`, `GEMINI_API_KEY`, `ADMIN_TOKEN`, `FIREBASE_PROJECT_ID`, plus optional
-`ZAKAZ_SEARCH_STORE`, `ZAKAZ_BARCODE_STORES`, `SILPO_BRANCH_ID`, `SILPO_ENRICH_TOP_K`,
-`VARUS_SEARCH_LIMIT` (see `app/config.py`).
+Required: `DATABASE_URL`, `GEMINI_API_KEY`, `ADMIN_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS`. Everything else
+has a default in `app/config.py`.
