@@ -13,6 +13,7 @@ account is deleted.
 | Silpo | search; its barcodes are remembered, so its goods can be scanned later | `silpo:<id>` | `app/silpo.py` |
 | VARUS | search, barcodes; only for contract 2 | `varus:<sku>` | `app/varus.py` |
 | Open Food Facts | barcodes, mostly imported goods | `off:<ean>` | `app/off.py` |
+| Dishes of McDonald's, typed in by hand from its site | questions by name that would go to Gemini | `gemini-mcdonald-s-<name>` | `app/restaurants.py` |
 | Gemini with Google Search | whatever the others do not have | `gemini-<name>` | `app/gemini.py` |
 
 A scan goes through zakaz, VARUS, the shop products already stored, Open Food Facts and Gemini, in this
@@ -50,7 +51,7 @@ Food lookups need `Authorization: Bearer <Firebase ID token>` or `X-Admin-Token`
 | `GET /v1/search?q=&page=` | products by name; pages count from 0 |
 | `GET /v1/product?slug=` | one product, fresh from its shop, or the stored one if the shop does not answer |
 | `GET /v1/barcode/{code}` | the product behind a barcode or a Novus scale label |
-| `GET /v1/ai?q=&refresh=` | Gemini by name; answers are kept, `refresh=true` asks again |
+| `GET /v1/ai?q=&refresh=` | a dish of a restaurant, else Gemini by name; answers are kept, `refresh=true` asks again |
 | `GET /v1/image/{slug}` | product photo, public, kept on disk |
 
 User data needs the bearer token of its owner; reading a shared recipe or a photo needs only its address.

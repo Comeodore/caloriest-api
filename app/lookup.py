@@ -9,6 +9,7 @@ from urllib.parse import quote
 from app.gemini import make_slug, retry_seconds
 from app.merge import merge_results, slug_for
 from app.nutrition import alcohol_limit, macros_consistent, resolve_zero_macro, usable_label
+from app.restaurants import find_dish
 from app.sources import Found, SourceUnavailable, drop, gtin14, is_internal, weighed_code
 from app.text import strip_brand_from_name, strip_pack_size
 
@@ -468,6 +469,9 @@ class Lookup:
 
     async def ai(self, q: str, refresh: bool) -> Tuple:
         """The status and the body, and the headers when there are any."""
+        dish = find_dish(q)
+        if dish:
+            return 200, self._payload(dish, cached=True, query=q)
         if not self.gemini.enabled:
             return 503, {"found": False, "query": q, "reason": "ai_disabled"}
         question = q.strip()
