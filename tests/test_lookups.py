@@ -16,6 +16,7 @@ def test_search_merges_both_shops(api, upstreams):
 
 
 def test_barcode_found_in_a_shop_is_stored(api, upstreams, db, gemini):
+    upstreams.on("openfoodfacts", {"status": 0})
     upstreams.on("/products/04820000000017/", {"product": MILK})
 
     response = api.get("/v1/barcode/4820000000017")

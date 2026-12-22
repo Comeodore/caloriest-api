@@ -1,11 +1,12 @@
 import asyncio
 import logging
 import re
-from typing import Optional
+from typing import Optional, Tuple
 
 import httpx
 
 from app.nutrition import resolve_zero_macro, usable_label
+from app.sources import SourceUnavailable, drop, get_json
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +106,7 @@ def _parse_nutrient(detail: dict) -> dict:
 class SilpoClient:
     def __init__(self, timeout: float, branch_id: str, max_concurrent_detail: int = 5):
         self._branch = branch_id
+        self._timeout = timeout
         self._sem = asyncio.Semaphore(max_concurrent_detail)
         self._client = httpx.AsyncClient(
             base_url=BASE_URL,
@@ -117,32 +119,19 @@ class SilpoClient:
         await self._client.aclose()
 
     async def search(self, query: str, limit: int = 20) -> list:
-        try:
-            r = await self._client.get(
-                f"/v1/uk/branches/{self._branch}/products",
-                params={"search": query, "limit": limit, "offset": 0},
-            )
-            if r.status_code != 200:
-                logger.warning(f"⚠️ silpo search '{query}' status {r.status_code}")
-                return []
-            items = (r.json() or {}).get("items") or []
-        except Exception as e:
-            logger.warning(f"⚠️ silpo search '{query}' error: {e}")
-            return []
+        params = {"search": query, "limit": limit, "offset": 0}
+        data = await get_json(self._client, f"/v1/uk/branches/{self._branch}/products", self._timeout, params)
+        items = (data or {}).get("items") or []
         out = [m for m in (_map_list_item(i) for i in items) if m and m["name"]]
         logger.info(f"🟢 silpo search '{query}' -> {len(out)} items")
         return out
 
     async def detail(self, product_id: str) -> Optional[dict]:
         async with self._sem:
-            try:
-                r = await self._client.get(f"/v1/uk/branches/{self._branch}/products/{product_id}")
-                if r.status_code != 200:
-                    return None
-                detail = r.json() or {}
-            except Exception as e:
-                logger.warning(f"⚠️ silpo detail {product_id} error: {e}")
-                return None
+            path = f"/v1/uk/branches/{self._branch}/products/{product_id}"
+            detail = await get_json(self._client, path, self._timeout)
+        if not detail:
+            return None
         name = (detail.get("title") or "").strip() or None
         label = _parse_nutrient(detail)
         derived = resolve_zero_macro(label)
@@ -166,11 +155,19 @@ class SilpoClient:
             "imageLargeURL": _image_url(detail, IMAGE_SIZE_LARGE),
         }
 
-    async def enrich(self, items: list, top_k: int) -> list:
-        targets = items[:top_k]
-        details = await asyncio.gather(*(self.detail(i["id"]) for i in targets))
-        enriched = []
-        for original, det in zip(targets, details):
-            if det and det["hasNutrition"]:
-                enriched.append(det)
-        return enriched
+    async def enrich(self, items: list, top_k: int, deadline: float) -> Tuple[list, bool]:
+        """The first `top_k` items with their nutrition, and whether every one was answered by `deadline` (loop time)."""
+        tasks = [asyncio.create_task(self.detail(item["id"])) for item in items[:top_k]]
+        if not tasks:
+            return [], True
+        try:
+            await asyncio.wait(tasks, timeout=max(0.0, deadline - asyncio.get_running_loop().time()))
+            answered = [task for task in tasks if task.done() and not task.exception()]
+        finally:
+            await drop(tasks)
+        if len(answered) < len(tasks):
+            logger.warning(f"⚠️ silpo answered {len(answered)}/{len(tasks)} details")
+        if not answered:
+            raise SourceUnavailable("no detail answered")
+        details = [task.result() for task in answered]
+        return [d for d in details if d and d["hasNutrition"]], len(answered) == len(tasks)

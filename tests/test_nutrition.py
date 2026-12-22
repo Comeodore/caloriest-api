@@ -126,6 +126,7 @@ def test_search_leaves_out_numbers_that_do_not_add_up(api, upstreams):
 
 
 def test_a_scan_goes_on_when_the_numbers_do_not_add_up(api, upstreams, db):
+    upstreams.on("openfoodfacts", {"status": 0})
     upstreams.on("stores-api.zakaz.ua", {"product": PESTO})
     upstreams.on("/stores/48215611/", {"product": zakaz_product("04820000000017", "Песто", 442, 5, 43, 9)})
 

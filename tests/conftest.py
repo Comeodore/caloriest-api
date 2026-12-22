@@ -21,6 +21,7 @@ class Upstreams:
     def __init__(self):
         self._routes = []
         self.requests = []
+        self.unexpected = []
 
     def on(self, fragment: str, answer, delay: float = 0.0):
         """`answer` is a dict (200 JSON), an int (status), an httpx.Response, an exception or a callable."""
@@ -46,7 +47,8 @@ class Upstreams:
             if isinstance(answer, dict):
                 return httpx.Response(200, json=answer)
             return answer
-        pytest.fail(f"unexpected upstream request: {url}")
+        self.unexpected.append(url)
+        raise httpx.ConnectError("nobody described this request")
 
 
 class FakeDatabase:
@@ -82,6 +84,14 @@ class FakeDatabase:
             if (row.get("barcode") or "").lstrip("0") == wanted:
                 return dict(row)
         return None
+
+    async def get_products_by_barcode(self, barcode, sources):
+        self._check()
+        wanted = barcode.lstrip("0")
+        return [
+            dict(row) for row in reversed(list(self.products.values()))
+            if (row.get("barcode") or "").lstrip("0") == wanted and row.get("source") in sources
+        ]
 
     async def upsert_product(self, slug, name, brand, kcal, protein, fat, carbs, **extra):
         self._check()
@@ -200,7 +210,9 @@ def upstreams(monkeypatch):
             "_client",
             httpx.AsyncClient(transport=httpx.MockTransport(fake), base_url=real.base_url, headers=real.headers),
         )
-    return fake
+    yield fake
+    # Requests run side by side and some answers are not waited for, so a failure inside one could go unseen.
+    assert fake.unexpected == [], "requests nobody described"
 
 
 @pytest.fixture
@@ -222,6 +234,20 @@ def gemini(monkeypatch):
 @pytest.fixture
 def api(upstreams, db, gemini):
     return Api()
+
+
+@pytest.fixture
+def limits(monkeypatch):
+    """Shortens the time limits: `limits(source=0.1, search=0.3)`, in seconds."""
+
+    def shorten(**seconds):
+        for name, value in seconds.items():
+            monkeypatch.setattr(main.settings, f"{name}_timeout_seconds", value)
+            if name == "source":
+                for client in (main.zakaz, main.silpo, main.off):
+                    monkeypatch.setattr(client, "_timeout", value)
+
+    return shorten
 
 
 @pytest.fixture

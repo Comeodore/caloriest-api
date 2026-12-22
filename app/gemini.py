@@ -258,10 +258,11 @@ def parse_gemini_json(text: str) -> dict:
 
 
 class GeminiClient:
-    def __init__(self, api_key: str, model: str):
+    def __init__(self, api_key: str, model: str, timeout: float):
         self._enabled = bool(api_key)
         self._model = model
-        self._client = genai.Client(api_key=api_key) if api_key else None
+        http_options = types.HttpOptions(timeout=int(timeout * 1000))
+        self._client = genai.Client(api_key=api_key, http_options=http_options) if api_key else None
         self._config = types.GenerateContentConfig(
             tools=[types.Tool(google_search=types.GoogleSearch())],
             system_instruction=[types.Part.from_text(text=SYSTEM_INSTRUCTION)],

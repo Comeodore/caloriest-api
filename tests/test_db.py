@@ -68,3 +68,17 @@ def test_expired_shares_are_purged():
 
     purged, old, new = with_database(scenario)
     assert (purged, old, new["owner_uid"]) == (1, None, "ann")
+
+
+def test_products_of_the_wanted_sources_are_found_by_barcode_newest_first():
+    async def scenario(db):
+        await db.upsert_product("zakaz:1", "Стара", None, 52, 3, 2, 5, barcode="4820000000017", source="zakaz")
+        await db.upsert_product("silpo:1", "Нова", None, 52, 3, 2, 5, barcode="04820000000017", source="silpo")
+        await db.upsert_product("gemini-1", "Інша", None, 52, 3, 2, 5, barcode="04820000000017", source="gemini")
+        await db.upsert_product("zakaz:2", "Без коду", None, 52, 3, 2, 5, source="zakaz")
+        return [
+            [row["slug"] for row in await db.get_products_by_barcode(code, ["zakaz", "silpo"])]
+            for code in ("04820000000017", "4820000000017", "42")
+        ]
+
+    assert with_database(scenario) == [["silpo:1", "zakaz:1"], ["silpo:1", "zakaz:1"], []]

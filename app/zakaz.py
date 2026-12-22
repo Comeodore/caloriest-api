@@ -6,6 +6,7 @@ from typing import Optional
 import httpx
 
 from app.nutrition import resolve_zero_macro, usable_label
+from app.sources import Found, SourceUnavailable, drop, get_json
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +108,7 @@ class ZakazClient:
     def __init__(self, timeout: float, search_store: str, barcode_stores: list):
         self._search_store = search_store
         self._barcode_stores = barcode_stores
+        self._timeout = timeout
         self._client = httpx.AsyncClient(
             base_url=BASE_URL,
             headers={"User-Agent": USER_AGENT, "Accept-Language": "uk", "Accept": "application/json"},
@@ -121,18 +123,8 @@ class ZakazClient:
         params = {"q": query}
         if page and page > 0:
             params["page"] = page + 1  # zakaz counts from 1
-        try:
-            r = await self._client.get(
-                f"/stores/{self._search_store}/products/search/",
-                params=params,
-            )
-            if r.status_code != 200:
-                logger.warning(f"⚠️ zakaz search '{query}' status {r.status_code}")
-                return []
-            results = (r.json() or {}).get("results") or []
-        except Exception as e:
-            logger.warning(f"⚠️ zakaz search '{query}' error: {e}")
-            return []
+        data = await get_json(self._client, f"/stores/{self._search_store}/products/search/", self._timeout, params)
+        results = (data or {}).get("results") or []
         gate = "hasNutrition" if require_macros else "hasEnergy"
         out = []
         for item in results[:limit]:
@@ -143,25 +135,35 @@ class ZakazClient:
         return out
 
     async def _product_in_store(self, store_id: str, ean: str) -> Optional[dict]:
-        try:
-            r = await self._client.get(f"/stores/{store_id}/products/{ean}/")
-            if r.status_code != 200:
-                return None
-            product = (r.json() or {}).get("product")
-            if not product:
-                return None
-            return _map_product(product, store_id)
-        except Exception as e:
-            logger.warning(f"⚠️ zakaz product {store_id}/{ean} error: {e}")
-            return None
+        data = await get_json(self._client, f"/stores/{store_id}/products/{ean}/", self._timeout)
+        product = (data or {}).get("product")
+        return _map_product(product, store_id) if product else None
 
-    async def barcode(self, ean: str, require_macros: bool = True) -> Optional[dict]:
+    async def find(self, ean: str, require_macros: bool = True) -> Found:
+        """Asks every store at once. The first one in their order that has the product complete gives the answer."""
         code = gtin14(ean)
         gate = "hasNutrition" if require_macros else "hasEnergy"
-        for store_id in self._barcode_stores:
-            mapped = await self._product_in_store(store_id, code)
-            if mapped and mapped[gate]:
-                logger.info(f"🔎 zakaz barcode {code} found in store {store_id}")
-                return mapped
-        logger.info(f"🔎 zakaz barcode {code} not found (checked {len(self._barcode_stores)} stores)")
-        return None
+        found = Found(asked=len(self._barcode_stores))
+        tasks = [asyncio.create_task(self._product_in_store(store_id, code)) for store_id in self._barcode_stores]
+        try:
+            for store_id, task in zip(self._barcode_stores, tasks):
+                try:
+                    mapped = await task
+                except Exception as e:
+                    logger.warning(f"⚠️ zakaz store {store_id} unavailable for {code}: {e}")
+                    found.failed += 1
+                    continue
+                if mapped and mapped[gate]:
+                    logger.info(f"🔎 zakaz barcode {code} found in store {store_id}")
+                    found.product = mapped
+                    return found
+        finally:
+            await drop(tasks)
+        logger.info(f"🔎 zakaz barcode {code} not found ({found.asked - found.failed}/{found.asked} stores answered)")
+        return found
+
+    async def barcode(self, ean: str, require_macros: bool = True) -> Optional[dict]:
+        found = await self.find(ean, require_macros)
+        if not found.product and found.failed:
+            raise SourceUnavailable(f"{found.failed} of {found.asked} stores did not answer")
+        return found.product

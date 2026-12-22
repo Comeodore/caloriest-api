@@ -1,3 +1,7 @@
+import asyncio
+
+from app import main
+from app.image_backfill import ImageResolver
 from conftest import zakaz_product
 
 
@@ -20,3 +24,19 @@ def test_the_second_page_follows_the_first(api, upstreams):
     assert [i["slug"] for i in first["items"]] == ["zakaz:04820000000017"]
     assert [i["slug"] for i in second["items"]] == ["zakaz:04820000000024"]
     assert (first["page"], second["page"]) == (0, 1)
+
+
+def test_the_image_backfill_finds_products_with_energy_only(upstreams, db):
+    photo = {"s350x350": "https://img.zakaz.ua/s.jpg", "s1350x1350": "https://img.zakaz.ua/l.jpg"}
+    bar = zakaz_product("04820000000017", "Батончик", 450, brand="Ферма", img=photo)
+    upstreams.on("stores-api.zakaz.ua", {"product": bar, "results": [bar]})
+
+    async def resolve(*product):
+        return await ImageResolver(main.zakaz, main.silpo, db, "https://api.test", 0).resolve(*product)
+
+    by_barcode = asyncio.run(resolve("Батончик", "Ферма", "4820000000017"))
+    db.products.clear()
+    by_name = asyncio.run(resolve("Батончик", "Ферма", None))
+
+    assert by_barcode == by_name == "https://api.test/v1/image/zakaz:04820000000017"
+    assert db.products["zakaz:04820000000017"]["image_url"] == "https://img.zakaz.ua/l.jpg"

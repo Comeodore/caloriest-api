@@ -4,7 +4,15 @@ from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
     database_url: str
-    http_timeout_seconds: float = 20.0
+    http_timeout_seconds: float = 20.0  # product photos
+
+    # The app gives up a few seconds after each of these limits.
+    source_timeout_seconds: float = 5.0  # one request to a shop or Open Food Facts
+    search_timeout_seconds: float = 8.0
+    product_timeout_seconds: float = 8.0
+    barcode_timeout_seconds: float = 20.0
+    ai_timeout_seconds: float = 25.0
+    gemini_timeout_seconds: float = 60.0  # one request to Gemini
 
     zakaz_search_store: str = "482010105"
     zakaz_barcode_stores: str = "482010105,48246401,48215611"

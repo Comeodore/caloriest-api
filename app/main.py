@@ -52,23 +52,23 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 db = Database(settings.database_url)
 zakaz = ZakazClient(
-    settings.http_timeout_seconds,
+    settings.source_timeout_seconds,
     search_store=settings.zakaz_search_store,
     barcode_stores=[s.strip() for s in settings.zakaz_barcode_stores.split(",") if s.strip()],
 )
 silpo = SilpoClient(
-    settings.http_timeout_seconds,
+    settings.source_timeout_seconds,
     branch_id=settings.silpo_branch_id,
     max_concurrent_detail=settings.silpo_max_concurrent_detail,
 )
-off = OpenFoodFactsClient(settings.http_timeout_seconds)
+off = OpenFoodFactsClient(settings.source_timeout_seconds)
 images = ImageStore(settings.image_cache_dir, settings.http_timeout_seconds)
 recipe_images = RecipeImageStore(settings.recipe_image_dir)
-gemini = GeminiClient(settings.gemini_api_key, settings.gemini_model)
+gemini = GeminiClient(settings.gemini_api_key, settings.gemini_model, settings.gemini_timeout_seconds)
 lookup = Lookup(settings, db, zakaz, silpo, off, gemini)
 firestore_client = FirestoreClient(settings.firebase_project_id)
 emoji_gemini = (
-    GeminiClient(settings.gemini_api_key, settings.backfill_gemini_model)
+    GeminiClient(settings.gemini_api_key, settings.backfill_gemini_model, settings.gemini_timeout_seconds)
     if settings.backfill_gemini_model
     else gemini
 )

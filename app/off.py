@@ -4,6 +4,7 @@ from typing import Optional
 import httpx
 
 from app.nutrition import KJ_PER_KCAL, alcohol_grams, resolve_zero_macro
+from app.sources import get_json
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +19,7 @@ def _num(v) -> Optional[float]:
 
 class OpenFoodFactsClient:
     def __init__(self, timeout: float):
+        self._timeout = timeout
         self._client = httpx.AsyncClient(
             base_url=BASE_URL,
             headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
@@ -29,15 +31,8 @@ class OpenFoodFactsClient:
         await self._client.aclose()
 
     async def barcode(self, ean: str) -> Optional[dict]:
-        try:
-            r = await self._client.get(f"/api/v2/product/{ean}.json", params={"fields": FIELDS})
-            if r.status_code != 200:
-                return None
-            data = r.json() or {}
-        except Exception as e:
-            logger.warning(f"⚠️ OFF barcode {ean} error: {e}")
-            return None
-        if data.get("status") != 1:
+        data = await get_json(self._client, f"/api/v2/product/{ean}.json", self._timeout, {"fields": FIELDS})
+        if not data or data.get("status") != 1:
             logger.info(f"🌍 OFF barcode {ean} not found")
             return None
         product = data.get("product") or {}

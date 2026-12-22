@@ -88,6 +88,19 @@ class Database:
             )
             return dict(row) if row else None
 
+    async def get_products_by_barcode(self, barcode: str, sources: list[str]) -> list[dict]:
+        """Every stored product of these sources with this barcode, the newest first."""
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT * FROM products
+                WHERE ltrim(barcode, '0') = ltrim($1, '0') AND source = ANY($2::text[])
+                ORDER BY updated_at DESC
+                """,
+                barcode, sources,
+            )
+            return [dict(row) for row in rows]
+
     async def upsert_product(
         self,
         slug: str,

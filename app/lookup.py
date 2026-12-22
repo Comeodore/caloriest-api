@@ -2,17 +2,20 @@ import asyncio
 import logging
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Tuple
+from typing import Any, Awaitable, Optional, Tuple
 
 from app.gemini import make_slug
 from app.merge import merge_results
-from app.nutrition import alcohol_limit, macros_consistent, resolve_zero_macro
+from app.nutrition import alcohol_limit, macros_consistent, resolve_zero_macro, usable_label
+from app.sources import SourceUnavailable, drop
 from app.text import strip_brand_from_name, strip_pack_size
 from app.zakaz import gtin14
 
 logger = logging.getLogger(__name__)
 
 PRODUCT_CODE = re.compile(r"[A-Za-z0-9-]{1,64}")
+SHOPS = ["zakaz", "silpo"]
+MACROS = ("kcal", "protein", "fat", "carbs")
 
 
 def _num(v) -> Optional[float]:
@@ -90,6 +93,41 @@ def _product_row(mapped: dict, barcode: Optional[str] = None) -> dict:
         "default_serving_g": _default_serving(liq, mapped.get("packSize")),
         "image_url": mapped.get("imageLargeURL") or mapped.get("imageURL"),
     }
+
+
+def _is_servable(row: Optional[dict]) -> bool:
+    """Whether a stored row is a shop product with all its numbers, and they add up."""
+    if not row or row.get("source") not in SHOPS:
+        return False
+    numbers = {key: row.get(key) for key in MACROS}
+    return None not in numbers.values() and usable_label(numbers, row.get("name")) == numbers
+
+
+def _miss(body: dict, asked: int, failed: int) -> Tuple[int, dict]:
+    """Not found, as firm as the sources that answered make it."""
+    if failed and failed == asked:
+        return 503, {"error": "sources_unavailable"}
+    return 404, {**body, "partial": True} if failed else body
+
+
+def _now() -> float:
+    return asyncio.get_running_loop().time()
+
+
+async def _within(deadline: float, request: Awaitable) -> Any:
+    async with asyncio.timeout_at(deadline):
+        return await request
+
+
+async def _attempt(source: str, request: Awaitable) -> Tuple[bool, Any]:
+    """Whether the source answered, and its answer."""
+    try:
+        return True, await request
+    except (SourceUnavailable, TimeoutError) as e:
+        logger.warning(f"⚠️ {source} unavailable: {e or type(e).__name__}")
+    except Exception as e:
+        logger.warning(f"⚠️ {source} error: {e}")
+    return False, None
 
 
 def _mapped_consistent(mapped: dict, label: str) -> bool:
@@ -204,11 +242,7 @@ class Lookup:
         if not query:
             return None
         logger.info(f"🔁 OFF nutrition inconsistent for {ean}, re-resolving via gemini by name '{query}'")
-        try:
-            data = await self.gemini.lookup(query)
-        except Exception as e:
-            logger.warning(f"⚠️ gemini re-resolve '{query}' error: {e}")
-            return None
+        data = await self.gemini.lookup(query)
         if not _gemini_data_usable(data, "gemini re-resolve"):
             return None
         if not data.get("product_name"):
@@ -217,7 +251,7 @@ class Lookup:
             data["brand"] = brand
         return await self._upsert_gemini_product(data, barcode=ean)
 
-    async def _gemini_barcode_lookup(self, ean: str) -> Optional[dict]:
+    async def _gemini_barcode_lookup(self, ean: str, remember_miss: bool) -> Optional[dict]:
         alias_key = f"barcode:{ean}"
         alias = await self.db.get_query_alias(alias_key)
         if alias:
@@ -229,13 +263,10 @@ class Lookup:
                 return None
         if not self.gemini.enabled:
             return None
-        try:
-            data = await self.gemini.lookup_barcode(ean)
-        except Exception as e:
-            logger.warning(f"⚠️ gemini barcode {ean} error: {e}")
-            return None
+        data = await self.gemini.lookup_barcode(ean)
         if not _gemini_data_usable(data, "gemini barcode"):
-            await self.db.set_query_alias(alias_key, None, found=False)
+            if remember_miss:
+                await self.db.set_query_alias(alias_key, None, found=False)
             return None
         row = await self._upsert_gemini_product(data, barcode=ean)
         await self.db.set_query_alias(alias_key, row["slug"], found=True)
@@ -252,67 +283,93 @@ class Lookup:
         await self._save(row)
         return self._payload(row, cached=False)
 
+    async def _zakaz_products(self, query: str, page: int, deadline: float) -> Tuple[list, bool]:
+        return await _within(deadline, self.zakaz.search(query, self.settings.zakaz_search_limit, page=page)), True
+
+    async def _silpo_products(self, query: str, deadline: float) -> Tuple[list, bool]:
+        listed = await _within(deadline, self.silpo.search(query, self.settings.silpo_search_limit))
+        return await self.silpo.enrich(listed, self.settings.silpo_enrich_top_k, deadline)
+
     async def search(self, q: str, page: int) -> Tuple[int, dict]:
         query = q.strip()
-        if page and page > 0:
-            zres = await self.zakaz.search(query, self.settings.zakaz_search_limit, page=page)
-            merged = merge_results(zres, [])
-        else:
-            zres, slist = await asyncio.gather(
-                self.zakaz.search(query, self.settings.zakaz_search_limit),
-                self.silpo.search(query, self.settings.silpo_search_limit),
-            )
-            senr = await self.silpo.enrich(slist, self.settings.silpo_enrich_top_k)
-            merged = merge_results(zres, senr)
+        deadline = _now() + self.settings.search_timeout_seconds
+        shops = {"zakaz": self._zakaz_products(query, page, deadline)}
+        if page <= 0:
+            shops["silpo"] = self._silpo_products(query, deadline)
+        answers = await asyncio.gather(*(_attempt(f"{shop} search", request) for shop, request in shops.items()))
+        if not any(answered for answered, _ in answers):
+            return 503, {"error": "sources_unavailable"}
 
-        items = [_search_item(u) for u in merged]
-        return 200, {"query": q, "page": page, "count": len(items), "items": items}
+        products, complete = {}, True
+        for shop, (answered, found) in zip(shops, answers):
+            products[shop], whole = found if answered else ([], False)
+            complete = complete and whole
+        items = [_search_item(u) for u in merge_results(products["zakaz"], products.get("silpo", []))]
+        body = {"query": q, "page": page, "count": len(items), "items": items}
+        return 200, body if complete else {**body, "partial": True}
+
+    async def _stored(self, code: str) -> Optional[dict]:
+        rows = await self.db.get_products_by_barcode(code, SHOPS)
+        return next(filter(_is_servable, rows), None)
+
+    async def _by_code(
+        self, code: str, limit: float, miss: dict, barcode: Optional[str] = None, by_digits: bool = False
+    ) -> Tuple[int, dict]:
+        """zakaz, then what it had when it last answered, then Open Food Facts, then Gemini."""
+        deadline = _now() + limit
+        off = asyncio.create_task(self.off.barcode(code))
+        try:
+            found = await self.zakaz.find(code)
+            if found.product:
+                return 200, await self._selected(found.product, barcode)
+            stored = await self._stored(code) if found.failed else None
+            if stored:
+                return 200, self._payload(stored, cached=True, barcode=barcode)
+            answered, mapped = await _attempt("off", off)
+        finally:
+            await drop([off])
+        if mapped and _mapped_consistent(mapped, "off"):
+            return 200, await self._selected(mapped, barcode)
+
+        asked, failed = found.asked + 1, found.failed + (not answered)
+        if mapped:
+            miss = {**miss, "reason": "inconsistent_macros"}
+            question = self._off_reresolve_via_gemini(mapped, gtin14(code))
+        elif by_digits:
+            question = self._gemini_barcode_lookup(code, remember_miss=not failed)
+        else:
+            return _miss(miss, asked, failed)
+        answered, row = await _attempt("gemini", _within(deadline, question))
+        if row:
+            return 200, self._payload(row, cached=False, barcode=barcode)
+        if self.gemini.enabled:
+            asked, failed = asked + 1, failed + (not answered)
+        return _miss(miss, asked, failed)
 
     async def product(self, slug: str) -> Tuple[int, dict]:
         source, _, code = slug.partition(":")
-        if not PRODUCT_CODE.fullmatch(code):
+        if source not in ("zakaz", "off", "silpo") or not PRODUCT_CODE.fullmatch(code):
             return 404, {"found": False, "slug": slug, "reason": "unknown_slug"}
+        limit = self.settings.product_timeout_seconds
+        if source != "silpo":
+            return await self._by_code(code, limit, {"found": False, "slug": slug, "reason": "not_found"})
 
-        if source in ("zakaz", "off"):
-            mapped = await self.zakaz.barcode(code)
-            if mapped:
-                return 200, await self._selected(mapped)
-            mapped = await self.off.barcode(code)
-            if mapped:
-                if _mapped_consistent(mapped, "off"):
-                    return 200, await self._selected(mapped)
-                row = await self._off_reresolve_via_gemini(mapped, gtin14(code))
-                if row:
-                    return 200, self._payload(row, cached=False)
-            return 404, {"found": False, "slug": slug, "reason": "not_found"}
-
-        if source == "silpo":
-            det = await self.silpo.detail(code)
-            if not det or not det["hasNutrition"]:
-                return 404, {"found": False, "slug": slug, "reason": "no_macros"}
-            return 200, await self._selected(det)
-
-        return 404, {"found": False, "slug": slug, "reason": "unknown_slug"}
+        answered, detail = await _attempt("silpo", _within(_now() + limit, self.silpo.detail(code)))
+        if not answered:
+            stored = await self.db.get_product(slug)
+            if _is_servable(stored):
+                return 200, self._payload(stored, cached=True)
+            return 503, {"error": "sources_unavailable"}
+        if not detail or not detail["hasNutrition"]:
+            return 404, {"found": False, "slug": slug, "reason": "no_macros"}
+        return 200, await self._selected(detail)
 
     async def barcode(self, ean: str) -> Tuple[int, dict]:
-        ean = gtin14(ean)
-        if not PRODUCT_CODE.fullmatch(ean):
-            return 404, {"found": False, "barcode": ean}
-        mapped = await self.zakaz.barcode(ean)
-        if mapped:
-            return 200, await self._selected(mapped, barcode=ean)
-        mapped = await self.off.barcode(ean)
-        if mapped:
-            if _mapped_consistent(mapped, "off"):
-                return 200, await self._selected(mapped, barcode=ean)
-            row = await self._off_reresolve_via_gemini(mapped, ean)
-            if row:
-                return 200, self._payload(row, cached=False, barcode=ean)
-            return 404, {"found": False, "barcode": ean, "reason": "inconsistent_macros"}
-        row = await self._gemini_barcode_lookup(ean)
-        if row:
-            return 200, self._payload(row, cached=False, barcode=ean)
-        return 404, {"found": False, "barcode": ean}
+        code = gtin14(ean)
+        miss = {"found": False, "barcode": code}
+        if not PRODUCT_CODE.fullmatch(code):
+            return 404, miss
+        return await self._by_code(code, self.settings.barcode_timeout_seconds, miss, barcode=code, by_digits=True)
 
     async def ai(self, q: str) -> Tuple[int, dict]:
         if not self.gemini.enabled:
@@ -329,7 +386,9 @@ class Lookup:
                 return 200, self._payload(row, cached=True, query=q)
 
         try:
-            data = await self.gemini.lookup(q)
+            data = await _within(_now() + self.settings.ai_timeout_seconds, self.gemini.lookup(q))
+        except TimeoutError:
+            return 504, {"error": "timeout"}
         except Exception as e:
             msg = str(e)
             if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
