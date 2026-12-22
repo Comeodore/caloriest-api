@@ -52,7 +52,7 @@ def _pack_size(display_ratio: Optional[str]) -> Optional[float]:
 
 IMAGE_BASE = "https://images.silpo.ua/products"
 IMAGE_SIZE = "300x300"
-IMAGE_SIZE_LARGE = "800x800"
+IMAGE_SIZE_LARGE = "600x600"
 
 
 def _image_url(item: dict, size: str = IMAGE_SIZE) -> Optional[str]:

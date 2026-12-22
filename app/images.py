@@ -9,7 +9,8 @@ import httpx
 logger = logging.getLogger(__name__)
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"
-NEGATIVE_TTL_SECONDS = 6 * 3600
+MISSING_TTL_SECONDS = 6 * 3600
+FAILURE_TTL_SECONDS = 10 * 60
 _SAFE = re.compile(r"[^A-Za-z0-9._-]")
 
 MEDIA_TYPES = {
@@ -30,6 +31,11 @@ def _ext_for(url: str, content_type: Optional[str]) -> str:
         if path.endswith(ext):
             return ".jpg" if ext == ".jpeg" else ext
     return ".jpg"
+
+
+def _servable(url: str) -> str:
+    """Silpo stopped serving 800x800, the size that rows stored before December 2026 point at."""
+    return url.replace("//images.silpo.ua/products/800x800/", "//images.silpo.ua/products/600x600/", 1)
 
 
 class ImageStore:
@@ -60,6 +66,9 @@ class ImageStore:
                 return p
         return None
 
+    def _remember_failure(self, slug: str, ttl: int) -> None:
+        self._negative[slug] = time.time() + ttl
+
     def _negative_hit(self, slug: str) -> bool:
         until = self._negative.get(slug)
         if until is None:
@@ -76,14 +85,14 @@ class ImageStore:
         if self._negative_hit(slug):
             return None
         try:
-            r = await self._client.get(upstream_url)
+            r = await self._client.get(_servable(upstream_url))
         except Exception as e:
             logger.warning(f"⚠️ image fetch {slug} error: {e}")
-            self._negative[slug] = time.time() + NEGATIVE_TTL_SECONDS
+            self._remember_failure(slug, FAILURE_TTL_SECONDS)
             return None
         if r.status_code != 200 or not r.content:
             logger.info(f"🖼️ image fetch {slug} upstream status {r.status_code}")
-            self._negative[slug] = time.time() + NEGATIVE_TTL_SECONDS
+            self._remember_failure(slug, MISSING_TTL_SECONDS if r.status_code in (404, 410) else FAILURE_TTL_SECONDS)
             return None
         ext = _ext_for(upstream_url, r.headers.get("content-type"))
         path = self._dir / f"{self._key(slug)}{ext}"
