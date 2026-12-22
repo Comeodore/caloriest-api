@@ -30,6 +30,7 @@ from app.zakaz import ZakazClient, gtin14
 
 SHARE_TTL_DAYS = 30
 MAX_SHARE_DISHES = 15
+PRODUCT_CODE = re.compile(r"[A-Za-z0-9-]{1,64}")
 RECIPE_IMAGE_ID = re.compile(r"[A-Za-z0-9_-]{16,64}")
 APPLE_APP_SITE_ASSOCIATION = {
     "applinks": {
@@ -454,25 +455,27 @@ async def search(q: str = Query(..., min_length=1), page: int = 0):
 
 @app.get("/v1/product", dependencies=[Depends(require_auth)])
 async def product(slug: str):
-    if slug.startswith("zakaz:") or slug.startswith("off:"):
-        ean = slug.split(":", 1)[1]
-        mapped = await zakaz.barcode(ean)
+    source, _, code = slug.partition(":")
+    if not PRODUCT_CODE.fullmatch(code):
+        return JSONResponse({"found": False, "slug": slug, "reason": "unknown_slug"}, status_code=404)
+
+    if source in ("zakaz", "off"):
+        mapped = await zakaz.barcode(code)
         if mapped:
             await _persist_selected(mapped)
             return _payload_from_mapped(mapped)
-        mapped = await off.barcode(ean)
+        mapped = await off.barcode(code)
         if mapped:
             if _mapped_consistent(mapped, "off"):
                 await _persist_selected(mapped)
                 return _payload_from_mapped(mapped)
-            row = await _off_reresolve_via_gemini(mapped, gtin14(ean))
+            row = await _off_reresolve_via_gemini(mapped, gtin14(code))
             if row:
                 return _payload(row, cached=False)
         return JSONResponse({"found": False, "slug": slug, "reason": "not_found"}, status_code=404)
 
-    if slug.startswith("silpo:"):
-        pid = slug.split(":", 1)[1]
-        det = await silpo.detail(pid)
+    if source == "silpo":
+        det = await silpo.detail(code)
         if not det or not det["hasNutrition"]:
             return JSONResponse({"found": False, "slug": slug, "reason": "no_macros"}, status_code=404)
         await _persist_selected(det)
@@ -484,6 +487,8 @@ async def product(slug: str):
 @app.get("/v1/barcode/{ean}", dependencies=[Depends(require_auth)])
 async def barcode(ean: str):
     ean = gtin14(ean)
+    if not PRODUCT_CODE.fullmatch(ean):
+        return JSONResponse({"found": False, "barcode": ean}, status_code=404)
     mapped = await zakaz.barcode(ean)
     if mapped:
         await _persist_selected(mapped, barcode=ean)
