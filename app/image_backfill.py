@@ -147,7 +147,7 @@ class ImageBackfiller:
 
     def _load(self, coll):
         db = self._fs.client()
-        return [(snap.reference, snap.to_dict() or {}) for snap in db.collection_group(coll).stream()]
+        return [(snap, snap.to_dict() or {}) for snap in db.collection_group(coll).stream()]
 
     async def run(self, reason: str = "forced") -> dict:
         if self._running:
@@ -161,6 +161,7 @@ class ImageBackfiller:
             "reason": reason,
             "scanned": 0,
             "retailer_lookups": 0,
+            "skipped_changed": 0,
             "errors": 0,
             "updated": {"foods": 0, "ingredients": 0, "diary": 0, "dish_ingredients": 0},
             "unmatched": {"foods": 0, "ingredients": 0, "diary": 0, "dish_ingredients": 0},
@@ -185,11 +186,11 @@ class ImageBackfiller:
     async def _fill_flat(self, coll, resolver, summary, collect_paths: bool = False) -> dict:
         images = {}
         docs = await asyncio.to_thread(self._load, coll)
-        for ref, d in docs:
+        for snap, d in docs:
             summary["scanned"] += 1
             if _has_image(d):
                 if collect_paths:
-                    images[ref.path] = d["imageURL"]
+                    images[snap.reference.path] = d["imageURL"]
                 continue
             if (d.get("source") or "") in SKIP_SOURCES:
                 continue
@@ -203,26 +204,30 @@ class ImageBackfiller:
                 summary["unmatched"][coll] += 1
                 continue
             try:
-                await asyncio.to_thread(ref.update, {"imageURL": url})
-                summary["updated"][coll] += 1
-                if collect_paths:
-                    images[ref.path] = url
+                written = await asyncio.to_thread(self._fs.update_if_unchanged, snap, {"imageURL": url})
             except Exception as e:
                 summary["errors"] += 1
-                logger.warning(f"⚠️ {coll} update failed '{(d.get('name') or '')[:40]}': {e}")
+                logger.warning(f"⚠️ {coll} update failed '{(d.get('name') or '')[:40]}': {type(e).__name__}")
+                continue
+            if not written:
+                summary["skipped_changed"] += 1
+                continue
+            summary["updated"][coll] += 1
+            if collect_paths:
+                images[snap.reference.path] = url
         logger.info(f"🖼️ [{coll}] scanned={len(docs)} updated={summary['updated'][coll]} unmatched={summary['unmatched'][coll]}")
         return images
 
     async def _fill_diary(self, resolver, summary, food_images: dict) -> None:
         docs = await asyncio.to_thread(self._load, "diary")
-        for ref, d in docs:
+        for snap, d in docs:
             summary["scanned"] += 1
             if _has_image(d):
                 continue
             url = None
             food_id = _clean(d.get("foodId"))
             if food_id:
-                user_path = ref.parent.parent.path
+                user_path = snap.reference.parent.parent.path
                 url = food_images.get(f"{user_path}/{food_id}")
             if not url and not food_id:
                 try:
@@ -235,19 +240,23 @@ class ImageBackfiller:
                 summary["unmatched"]["diary"] += 1
                 continue
             try:
-                await asyncio.to_thread(ref.update, {"imageURL": url})
-                summary["updated"]["diary"] += 1
+                written = await asyncio.to_thread(self._fs.update_if_unchanged, snap, {"imageURL": url})
             except Exception as e:
                 summary["errors"] += 1
-                logger.warning(f"⚠️ diary update failed: {e}")
+                logger.warning(f"⚠️ diary update failed: {type(e).__name__}")
+                continue
+            if written:
+                summary["updated"]["diary"] += 1
+            else:
+                summary["skipped_changed"] += 1
         logger.info(f"🖼️ [diary] scanned={len(docs)} updated={summary['updated']['diary']} unmatched={summary['unmatched']['diary']}")
 
     async def _fill_dishes(self, resolver, summary) -> None:
         docs = await asyncio.to_thread(self._load, "dishes")
-        for ref, d in docs:
+        for snap, d in docs:
             summary["scanned"] += 1
             new_list = []
-            changed = False
+            filled = 0
             for ing in d.get("ingredients") or []:
                 if not isinstance(ing, dict) or _has_image(ing):
                     new_list.append(ing)
@@ -261,16 +270,20 @@ class ImageBackfiller:
                     continue
                 if url:
                     ing = {**ing, "imageURL": url}
-                    changed = True
-                    summary["updated"]["dish_ingredients"] += 1
+                    filled += 1
                 else:
                     summary["unmatched"]["dish_ingredients"] += 1
                 new_list.append(ing)
-            if not changed:
+            if not filled:
                 continue
             try:
-                await asyncio.to_thread(ref.update, {"ingredients": new_list})
+                written = await asyncio.to_thread(self._fs.update_if_unchanged, snap, {"ingredients": new_list})
             except Exception as e:
                 summary["errors"] += 1
-                logger.warning(f"⚠️ dish update failed '{(d.get('name') or '')[:40]}': {e}")
+                logger.warning(f"⚠️ dish update failed '{(d.get('name') or '')[:40]}': {type(e).__name__}")
+                continue
+            if written:
+                summary["updated"]["dish_ingredients"] += filled
+            else:
+                summary["skipped_changed"] += 1
         logger.info(f"🖼️ [dishes] dish_ingredients updated={summary['updated']['dish_ingredients']} unmatched={summary['unmatched']['dish_ingredients']}")

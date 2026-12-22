@@ -1,5 +1,7 @@
 import logging
 
+from google.api_core.exceptions import FailedPrecondition, NotFound
+
 logger = logging.getLogger(__name__)
 
 
@@ -30,3 +32,12 @@ class FirestoreClient:
 
     def client(self):
         return self._db
+
+    def update_if_unchanged(self, snapshot, fields: dict) -> bool:
+        """Writes only while the document is still as it was read; False when it was edited or deleted since."""
+        unchanged = self._db.write_option(last_update_time=snapshot.update_time)
+        try:
+            snapshot.reference.update(fields, option=unchanged)
+        except (FailedPrecondition, NotFound):
+            return False
+        return True

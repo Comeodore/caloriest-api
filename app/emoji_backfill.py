@@ -96,6 +96,7 @@ class EmojiBackfiller:
             "delay": self._eff_delay,
             "scanned": 0,
             "skipped_with_image": 0,
+            "skipped_changed": 0,
             "gemini_calls": 0,
             "errors": 0,
             "updated": {"foods": 0, "ingredients": 0, "dishes": 0, "dish_ingredients": 0, "diary": 0},
@@ -126,7 +127,7 @@ class EmojiBackfiller:
 
     def _load(self, coll):
         db = self._fs.client()
-        return [(snap.reference, snap.to_dict() or {}) for snap in db.collection_group(coll).stream()]
+        return [(snap, snap.to_dict() or {}) for snap in db.collection_group(coll).stream()]
 
     async def _pick(self, resolver, name, brand, summary):
         name = (name or "").strip()
@@ -152,7 +153,7 @@ class EmojiBackfiller:
         if not self._force:
             for _, d in docs:
                 resolver.seed(d.get("name"), d.get("brand"), d.get("emoji"))
-        for ref, d in docs:
+        for snap, d in docs:
             summary["scanned"] += 1
             existing = _emoji_str(d.get("emoji"))
             if not self._force and existing:
@@ -164,11 +165,15 @@ class EmojiBackfiller:
             if not emoji or emoji == existing:
                 continue
             try:
-                await asyncio.to_thread(ref.update, {"emoji": emoji})
-                summary["updated"][coll] += 1
+                written = await asyncio.to_thread(self._fs.update_if_unchanged, snap, {"emoji": emoji})
             except Exception as e:
                 summary["errors"] += 1
-                logger.warning(f"⚠️ {coll} update failed '{(d.get('name') or '')[:40]}': {e}")
+                logger.warning(f"⚠️ {coll} update failed '{(d.get('name') or '')[:40]}': {type(e).__name__}")
+                continue
+            if written:
+                summary["updated"][coll] += 1
+            else:
+                summary["skipped_changed"] += 1
         logger.info(f"🎨 [{coll}] scanned={len(docs)} updated={summary['updated'].get(coll, 0)}")
 
     async def _fill_dishes(self, resolver, summary):
@@ -179,7 +184,7 @@ class EmojiBackfiller:
                 for ing in d.get("ingredients") or []:
                     if isinstance(ing, dict):
                         resolver.seed(ing.get("name"), ing.get("brand"), ing.get("emoji"))
-        for ref, d in docs:
+        for snap, d in docs:
             summary["scanned"] += 1
             update = {}
             existing_dish = _emoji_str(d.get("emoji"))
@@ -188,7 +193,7 @@ class EmojiBackfiller:
                 if emoji and emoji != existing_dish:
                     update["emoji"] = emoji
             new_list = []
-            changed = False
+            filled = 0
             for ing in d.get("ingredients") or []:
                 if not isinstance(ing, dict):
                     new_list.append(ing)
@@ -204,20 +209,24 @@ class EmojiBackfiller:
                 emoji = await self._pick(resolver, ing.get("name"), ing.get("brand"), summary)
                 if emoji and emoji != existing_ing:
                     ing = {**ing, "emoji": emoji}
-                    changed = True
-                    summary["updated"]["dish_ingredients"] += 1
+                    filled += 1
                 new_list.append(ing)
-            if changed:
+            if filled:
                 update["ingredients"] = new_list
             if not update:
                 continue
             try:
-                await asyncio.to_thread(ref.update, update)
-                if "emoji" in update:
-                    summary["updated"]["dishes"] += 1
+                written = await asyncio.to_thread(self._fs.update_if_unchanged, snap, update)
             except Exception as e:
                 summary["errors"] += 1
-                logger.warning(f"⚠️ dish update failed '{(d.get('name') or '')[:40]}': {e}")
+                logger.warning(f"⚠️ dish update failed '{(d.get('name') or '')[:40]}': {type(e).__name__}")
+                continue
+            if not written:
+                summary["skipped_changed"] += 1
+                continue
+            summary["updated"]["dish_ingredients"] += filled
+            if "emoji" in update:
+                summary["updated"]["dishes"] += 1
         logger.info(
             f"🎨 [dishes] scanned={len(docs)} updated={summary['updated']['dishes']} "
             f"dish_ingredients={summary['updated']['dish_ingredients']}"
