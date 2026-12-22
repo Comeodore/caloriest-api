@@ -151,6 +151,7 @@ class TestSearch:
 class TestBarcode:
     def test_the_first_store_in_order_wins(self, api, upstreams):
         upstreams.on("openfoodfacts", {"status": 0})
+        upstreams.on("stores-api.zakaz.ua", 404)
         upstreams.on("/stores/482010105/", {"product": zakaz_product("04820000000017", "Перший", 52, 2.9, 2.5, 4.7)}, delay=0.1)
         upstreams.on("/stores/48246401/", {"product": zakaz_product("04820000000017", "Другий", 52, 2.9, 2.5, 4.7)})
         upstreams.on("/stores/48215611/", 500)

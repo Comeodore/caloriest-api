@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 from app import main
 from app.image_backfill import ImageResolver
 from conftest import zakaz_product
@@ -40,3 +42,12 @@ def test_the_image_backfill_finds_products_with_energy_only(upstreams, db):
 
     assert by_barcode == by_name == "https://api.test/v1/image/zakaz:04820000000017"
     assert db.products["zakaz:04820000000017"]["image_url"] == "https://img.zakaz.ua/l.jpg"
+
+
+@pytest.mark.parametrize("store", ["48225531", "48267601", "48221130"])
+def test_a_scan_asks_cosmos_megamarket_and_tavria_too(api, upstreams, store):
+    upstreams.on("openfoodfacts", {"status": 0})
+    upstreams.on("stores-api.zakaz.ua", 404)
+    upstreams.on(f"/stores/{store}/", {"product": zakaz_product("04820000000017", "Молоко", 52, 2.9, 2.5, 4.7)})
+
+    assert api.get("/v1/barcode/4820000000017").json()["name"] == "Молоко"

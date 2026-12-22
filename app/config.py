@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     database_timeout_seconds: float = 2.0  # one query of a lookup
 
     zakaz_search_store: str = "482010105"
-    zakaz_barcode_stores: str = "482010105,48246401,48215611"
+    zakaz_barcode_stores: str = "482010105,48246401,48215611,48225531,48267601,48221130"
     zakaz_search_limit: int = 30
 
     silpo_branch_id: str = "1ed43e73-051b-6842-a111-a5ad042eb496"
