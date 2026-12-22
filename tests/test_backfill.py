@@ -4,6 +4,7 @@ import copy
 import pytest
 from google.api_core.exceptions import FailedPrecondition, NotFound, PermissionDenied
 
+from app.config import Settings
 from app.emoji_backfill import EmojiBackfiller
 from app.firestore_client import FirestoreClient
 from app.image_backfill import ImageBackfiller
@@ -165,6 +166,17 @@ def test_emoji_job_skips_a_food_edited_or_deleted_meanwhile(store, lookups, capl
     assert summary["updated"]["foods"] == 1
     assert (summary["skipped_changed"], summary["errors"]) == (2, 0)
     assert [r for r in caplog.records if r.levelname != "INFO"] == []
+
+
+def test_emoji_job_is_off_without_collections(lookups, monkeypatch):
+    """deploy.sh starts a new container beside the running one with this setting."""
+    monkeypatch.setenv("BACKFILL_COLLECTIONS", "")
+    collections = Settings(database_url="unused").backfill_collections.split(",")
+    no_reads = object()
+
+    summary = asyncio.run(EmojiBackfiller(client_for(no_reads), lookups, collections=collections).run())
+
+    assert (summary["status"], summary["scanned"], summary["gemini_calls"]) == ("completed", 0, 0)
 
 
 def test_image_job_fills_what_is_missing(store, lookups):
