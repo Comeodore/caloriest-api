@@ -9,7 +9,7 @@ from urllib.parse import quote
 from app.gemini import make_slug
 from app.merge import merge_results
 from app.nutrition import alcohol_limit, macros_consistent, resolve_zero_macro, usable_label
-from app.sources import SourceUnavailable, drop, gtin14, is_internal, weighed_code
+from app.sources import Found, SourceUnavailable, drop, gtin14, is_internal, weighed_code
 from app.text import strip_brand_from_name, strip_pack_size
 
 logger = logging.getLogger(__name__)
@@ -84,15 +84,17 @@ def _slug_for(mapped: dict) -> str:
     return f"{prov}:{mapped['ean']}"
 
 
-def _product_row(mapped: dict, barcode: Optional[str]) -> dict:
-    """The products row of what a shop or Open Food Facts answered."""
+def _product_row(mapped: dict, code: Optional[str]) -> dict:
+    """The products row of what a shop or Open Food Facts answered. `code` is the one it was asked by."""
     liq = mapped.get("isLiquid")
+    barcodes = mapped.get("barcodes") or []
     return {
         "slug": _slug_for(mapped),
         "name": mapped.get("name"),
         "brand": mapped.get("brand"),
         **mapped["per100g"],
-        "barcode": barcode,
+        "barcode": code or next(iter(barcodes), None),
+        "barcodes": barcodes or None,
         "is_liquid": liq,
         "unit": _unit_for(liq),
         "source": mapped["provenance"],
@@ -305,7 +307,12 @@ class Lookup:
         listed = await _within(deadline, self.silpo.search(query, self.settings.silpo_search_limit))
         return await self.silpo.enrich(listed, self.settings.silpo_enrich_top_k, deadline)
 
-    async def search(self, q: str, page: int) -> Tuple[int, dict]:
+    async def _save_seen(self, products: list) -> None:
+        for mapped in products:
+            if not await self._db(self.db.upsert_product(**_product_row(mapped, None))):
+                return
+
+    async def search(self, q: str, page: int, after_reply: Callable) -> Tuple[int, dict]:
         query = q.strip()
         deadline = _now() + self.settings.search_timeout_seconds
         shops = {"zakaz": self._zakaz_products(query, page, deadline)}
@@ -319,6 +326,7 @@ class Lookup:
         for shop, (answered, found) in zip(shops, answers):
             products[shop], whole = found if answered else ([], False)
             complete = complete and whole
+        after_reply(self._save_seen, products.get("silpo", []))
         items = [_search_item(u) for u in merge_results(products["zakaz"], products.get("silpo", []))]
         body = {"query": q, "page": page, "count": len(items), "items": items}
         return 200, body if complete else {**body, "partial": True}
@@ -328,21 +336,23 @@ class Lookup:
         return next(filter(_is_servable, rows), None)
 
     async def _by_code(
-        self, code: str, limit: float, miss: dict, scanned: Optional[str] = None, by_digits: bool = False
+        self, code: str, deadline: float, miss: dict, scanned: Optional[str] = None, by_digits: bool = False,
+        known: Optional[dict] = None,
     ) -> Tuple[int, dict]:
-        """zakaz, then what it had when it last answered, then Open Food Facts, then Gemini."""
-        deadline = _now() + limit
+        """zakaz, then the shop products we have stored, then Open Food Facts, then Gemini."""
         off = [] if is_internal(code) else [asyncio.create_task(self.off.barcode(code))]
         try:
-            found = await self.zakaz.find(code)
+            _, found = await _attempt("zakaz", _within(deadline, self.zakaz.find(code)))
+            found = found or Found(asked=1, failed=1)
             if found.product:
                 return 200, await self._selected(found.product, code, scanned)
-            stored = await self._stored(code) if found.failed else None
+            stored = await self._stored(code)
             if stored:
                 return 200, self._payload(stored, cached=True, barcode=scanned)
-            known, asked, failed = found.known, found.asked, found.failed
+            asked, failed = found.asked + bool(known), found.failed
+            known = known or found.known
             for request in off:
-                answered, mapped = await _attempt("off", request)
+                answered, mapped = await _attempt("off", _within(deadline, request))
                 asked, failed = asked + 1, failed + (not answered)
                 if mapped and _has_numbers(mapped):
                     return 200, await self._selected(mapped, code, scanned)
@@ -377,12 +387,11 @@ class Lookup:
         source, _, code = slug.partition(":")
         if source not in ("zakaz", "off", "silpo") or not PRODUCT_CODE.fullmatch(code):
             return 404, {"found": False, "slug": slug, "reason": "unknown_slug"}
-        limit = self.settings.product_timeout_seconds
+        deadline = _now() + self.settings.product_timeout_seconds
         miss = {"found": False, "slug": slug, "reason": "not_found"}
         if source != "silpo":
-            return await self._by_code(gtin14(code), limit, miss)
+            return await self._by_code(gtin14(code), deadline, miss)
 
-        deadline = _now() + limit
         answered, detail = await _attempt("silpo", _within(deadline, self.silpo.detail(code)))
         if not answered:
             stored = await self._db(self.db.get_product(slug))
@@ -391,6 +400,8 @@ class Lookup:
             return _miss(miss, asked=1, failed=1)
         if detail and detail["hasNutrition"]:
             return 200, await self._selected(detail)
+        if detail and detail["name"] and detail["barcodes"]:
+            return await self._by_code(detail["barcodes"][0], deadline, miss, known=detail)
         if detail and detail["name"]:
             return await self._by_gemini(slug, detail, None, None, deadline, miss, asked=1, failed=0)
         return 404, miss
@@ -400,8 +411,8 @@ class Lookup:
         miss = {"found": False, "barcode": scanned}
         if not PRODUCT_CODE.fullmatch(scanned):
             return 404, miss
-        code = weighed_code(scanned) or scanned
-        return await self._by_code(code, self.settings.barcode_timeout_seconds, miss, scanned, by_digits=True)
+        deadline = _now() + self.settings.barcode_timeout_seconds
+        return await self._by_code(weighed_code(scanned) or scanned, deadline, miss, scanned, by_digits=True)
 
     async def ai(self, q: str, refresh: bool) -> Tuple[int, dict]:
         if not self.gemini.enabled:

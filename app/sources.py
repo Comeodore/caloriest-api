@@ -51,6 +51,15 @@ def is_internal(code: str) -> bool:
     return code[1] == "2" or code[1:3] in ("02", "04")
 
 
+def retail_code(raw) -> Optional[str]:
+    """The GTIN-14 of an EAN-8, UPC-A or EAN-13 that means the same product in every shop. None for any other code."""
+    digits = str(raw or "").strip()
+    code = gtin14(digits)
+    if len(digits) not in (8, 12, 13) or not (digits.isascii() and digits.isdigit()) or not digits.strip("0"):
+        return None
+    return code if has_check_digit(code) and not is_internal(code) else None
+
+
 def weighed_code(code: str) -> Optional[str]:
     """The zakaz code of what a Novus scale label from gtin14() is stuck on. Its digits 8 to 12 are the weight."""
     if len(code) == 14 and code.startswith("028") and code.isdigit() and has_check_digit(code):

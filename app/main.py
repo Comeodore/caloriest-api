@@ -185,8 +185,8 @@ def _reply(answer: Tuple[int, dict]) -> JSONResponse:
 
 
 @app.get("/v1/search", dependencies=[Depends(require_auth)])
-async def search(q: str = Query(..., min_length=1), page: int = 0):
-    return _reply(await lookup.search(q, page))
+async def search(background: BackgroundTasks, q: str = Query(..., min_length=1), page: int = 0):
+    return _reply(await lookup.search(q, page, after_reply=background.add_task))
 
 
 @app.get("/v1/product", dependencies=[Depends(require_auth)])

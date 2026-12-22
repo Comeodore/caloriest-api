@@ -55,7 +55,7 @@ class FakeDatabase:
     """The methods of app.db.Database, in memory. `down = True` makes every call fail like an outage."""
 
     FIELDS = ("name", "brand", "kcal", "protein", "fat", "carbs", "barcode", "is_liquid", "unit", "source",
-              "default_serving_g", "serving_name", "emoji", "image_url")
+              "default_serving_g", "serving_name", "emoji", "image_url", "barcodes")
 
     def __init__(self):
         self.down = False
@@ -90,7 +90,8 @@ class FakeDatabase:
         wanted = barcode.lstrip("0")
         return [
             dict(row) for row in reversed(list(self.products.values()))
-            if (row.get("barcode") or "").lstrip("0") == wanted and row.get("source") in sources
+            if ((row.get("barcode") or "").lstrip("0") == wanted or barcode in (row.get("barcodes") or []))
+            and row.get("source") in sources
         ]
 
     async def upsert_product(self, slug, name, brand, kcal, protein, fat, carbs, **extra):

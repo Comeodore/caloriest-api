@@ -6,7 +6,7 @@ from typing import Optional, Tuple
 import httpx
 
 from app.nutrition import resolve_zero_macro, usable_label
-from app.sources import SourceUnavailable, drop, get_json
+from app.sources import SourceUnavailable, drop, get_json, retail_code
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +103,12 @@ def _parse_nutrient(detail: dict) -> dict:
     return per100
 
 
+def _barcodes(detail: dict) -> list:
+    """The list mixes EAN codes with Silpo's own codes and those of whole cases."""
+    codes = (retail_code(raw) for raw in detail.get("barcodes") or [])
+    return list(dict.fromkeys(code for code in codes if code))
+
+
 class SilpoClient:
     def __init__(self, timeout: float, branch_id: str, max_concurrent_detail: int = 5):
         self._branch = branch_id
@@ -141,6 +147,7 @@ class SilpoClient:
             "id": product_id,
             "slug": detail.get("slug"),
             "ext": detail.get("externalProductId"),
+            "barcodes": _barcodes(detail),
             "name": name,
             "brand": (detail.get("brandTitle") or "").strip() or None,
             "country": (detail.get("countryOfOrigin") or None),

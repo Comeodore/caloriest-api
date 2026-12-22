@@ -82,3 +82,14 @@ def test_products_of_the_wanted_sources_are_found_by_barcode_newest_first():
         ]
 
     assert with_database(scenario) == [["silpo:1", "zakaz:1"], ["silpo:1", "zakaz:1"], []]
+
+
+def test_a_product_is_found_by_any_of_its_barcodes():
+    async def scenario(db):
+        codes = ["04820000000024", "03017620422003"]
+        await db.upsert_product("silpo:1", "Кефір", None, 41, 3, 1, 5, barcode=codes[0], barcodes=codes, source="silpo")
+        kept = await db.upsert_product("silpo:1", "Кефір", None, 42, 3, 1, 5, source="silpo")
+        found = [await db.get_products_by_barcode(code, ["silpo"]) for code in (*codes, "04820000000017")]
+        return kept["barcodes"] == codes, [[row["slug"] for row in rows] for rows in found]
+
+    assert with_database(scenario) == (True, [["silpo:1"], ["silpo:1"], []])

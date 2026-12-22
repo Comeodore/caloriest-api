@@ -278,6 +278,18 @@ def test_a_product_is_unavailable_when_no_source_answers(api, upstreams):
     assert (response.status_code, response.json()) == (503, {"error": "sources_unavailable"})
 
 
+@pytest.mark.parametrize("slug", ["zakaz:04820000000017", "silpo:s1"])
+def test_a_product_has_a_time_limit(api, upstreams, limits, timed, slug):
+    limits(product=0.2, source=5)
+    upstreams.on("", {}, delay=2)
+    upstreams.on("/products/s1", silpo_product("s1", "Кефір", barcodes=["4820000000017"]))
+
+    response, took = timed(lambda: api.get(f"/v1/product?slug={slug}"))
+
+    assert response.status_code == (503 if slug.startswith("zakaz") else 404)
+    assert took < 1
+
+
 def test_ai_has_a_time_limit(api, gemini, limits, timed):
     limits(ai=0.1)
     gemini.delay = 2
