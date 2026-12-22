@@ -120,7 +120,7 @@ class ZakazClient:
     async def search(self, query: str, limit: int = 30, page: int = 0, require_macros: bool = True) -> list:
         params = {"q": query}
         if page and page > 0:
-            params["page"] = page
+            params["page"] = page + 1  # zakaz counts from 1
         try:
             r = await self._client.get(
                 f"/stores/{self._search_store}/products/search/",
