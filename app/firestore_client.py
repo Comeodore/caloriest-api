@@ -4,6 +4,9 @@ from google.api_core.exceptions import FailedPrecondition, NotFound
 
 logger = logging.getLogger(__name__)
 
+# Far below the 500 writes of one commit: its size limit also counts the index entries of what it deletes.
+DELETE_BATCH = 100
+
 
 class FirestoreClient:
     def __init__(self, project_id: str = ""):
@@ -41,3 +44,29 @@ class FirestoreClient:
         except (FailedPrecondition, NotFound):
             return False
         return True
+
+    def delete_user(self, uid: str) -> int:
+        """Deletes users/{uid} and everything below it; returns how many documents were below.
+
+        Raises when anything could not be deleted, and may then be called again.
+        """
+        if not isinstance(uid, str) or not uid or "/" in uid:
+            raise ValueError("not a user id")
+        if self._db is None:
+            raise RuntimeError("Firestore is not connected")
+        user = self._db.collection("users").document(uid)
+        # Not client.recursive_delete(): it returns normally even when its writes failed.
+        below = [
+            snapshot.reference
+            for collection in user.collections()
+            for snapshot in collection.recursive().select(["__name__"]).stream()
+        ]
+        if not all(reference.path.startswith(f"users/{uid}/") for reference in below):
+            raise RuntimeError("refusing to delete documents outside the account")
+        for start in range(0, len(below), DELETE_BATCH):
+            batch = self._db.batch()
+            for reference in below[start : start + DELETE_BATCH]:
+                batch.delete(reference)
+            batch.commit()
+        user.delete()
+        return len(below)
