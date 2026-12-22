@@ -1,4 +1,5 @@
 import logging
+import secrets
 from typing import Optional
 
 import firebase_admin
@@ -12,6 +13,12 @@ def _ensure_app(project_id: str) -> None:
     if not firebase_admin._apps:
         options = {"projectId": project_id} if project_id else None
         firebase_admin.initialize_app(options=options)
+
+
+def admin_token_matches(given: Optional[str], expected: str) -> bool:
+    if not given or not expected:
+        return False
+    return secrets.compare_digest(given.encode("utf-8", "surrogatepass"), expected.encode("utf-8", "surrogatepass"))
 
 
 def verify_bearer(authorization: Optional[str], project_id: str) -> str:
@@ -38,7 +45,7 @@ def verify_request_auth(
     project_id: str,
     admin_token: str,
 ) -> None:
-    if admin_token and x_admin_token == admin_token:
+    if admin_token_matches(x_admin_token, admin_token):
         return
     if authorization and authorization.lower().startswith("bearer "):
         token = authorization.split(" ", 1)[1].strip()
