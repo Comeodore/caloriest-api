@@ -308,7 +308,7 @@ async def create_recipe_share(request: Request, uid: str = Depends(current_user)
     token = secrets.token_urlsafe(16)
     expires_at = datetime.now(timezone.utc) + timedelta(days=SHARE_TTL_DAYS)
     await db.create_share(token, uid, share.v, json.dumps({"v": share.v, "d": share.d}), expires_at)
-    logger.info(f"📤 recipe-share created token={token} owner={uid} dishes={len(share.d)}")
+    logger.info(f"📤 recipe-share created dishes={len(share.d)} bytes={len(data)}")
     return {"token": token}
 
 
@@ -328,7 +328,7 @@ async def get_recipe_share(token: str):
 @app.delete("/v1/recipe-share")
 async def delete_owned_recipe_shares(uid: str = Depends(current_user)):
     deleted = await db.delete_shares_for_owner(uid)
-    logger.info(f"🗑️ recipe-shares purged owner={uid} count={deleted}")
+    logger.info(f"🗑️ recipe-shares purged count={deleted}")
     return {"deleted": deleted}
 
 
@@ -349,7 +349,7 @@ async def upload_recipe_image(request: Request, uid: str = Depends(current_user)
     except Exception:
         recipe_images.delete(image_id)
         raise
-    logger.info(f"📷 recipe-image uploaded id={image_id} owner={uid} bytes={len(data)}")
+    logger.info(f"📷 recipe-image uploaded bytes={len(data)}")
     return {"id": image_id, "url": f"{settings.public_base_url}/v1/recipe-image/{image_id}"}
 
 
@@ -376,7 +376,7 @@ async def delete_recipe_image(image_id: str, uid: str = Depends(current_user)):
     deleted = await db.delete_recipe_image(image_id, uid)
     if deleted:
         recipe_images.delete(image_id)
-        logger.info(f"🗑️ recipe-image deleted id={image_id} owner={uid}")
+        logger.info("🗑️ recipe-image deleted")
     return {"deleted": deleted}
 
 
@@ -385,7 +385,7 @@ async def delete_owned_recipe_images(uid: str = Depends(current_user)):
     ids = await db.delete_recipe_images_for_owner(uid)
     for image_id in ids:
         recipe_images.delete(image_id)
-    logger.info(f"🗑️ recipe-images purged owner={uid} count={len(ids)}")
+    logger.info(f"🗑️ recipe-images purged count={len(ids)}")
     return {"deleted": len(ids)}
 
 

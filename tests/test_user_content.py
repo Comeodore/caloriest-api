@@ -39,3 +39,20 @@ def test_photo_round_trip(api, signed_in, photo_folder):
 
 def test_only_jpeg_photos(api, signed_in):
     assert api.post("/v1/recipe-image", content=b"GIF89a", headers=signed_in("ann")).status_code == 415
+
+
+def test_the_log_names_nobody(api, signed_in, caplog):
+    """A share token is the only key to a recipe, and logs leave the server."""
+    caplog.set_level("INFO")
+    ann = signed_in("uid-of-ann")
+    token = api.post("/v1/recipe-share", json=SHARE, headers=ann).json()["token"]
+    api.delete("/v1/recipe-share", headers=ann)
+    first, second = (api.post("/v1/recipe-image", content=JPEG, headers=ann).json()["id"] for _ in range(2))
+    api.delete(f"/v1/recipe-image/{first}", headers=ann)
+    api.delete("/v1/recipe-image", headers=ann)
+
+    ours = [record.getMessage() for record in caplog.records if record.name.startswith("app.")]
+    assert [secret for secret in ("uid-of-ann", token, first, second) if secret in "\n".join(ours)] == []
+    for line in ("recipe-share created dishes=1", "recipe-shares purged count=1", f"recipe-image uploaded bytes={len(JPEG)}",
+                 "recipe-image deleted", "recipe-images purged count=1"):
+        assert any(line in message for message in ours), line
