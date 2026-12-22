@@ -320,7 +320,9 @@ class Lookup:
 
     async def _selected(self, mapped: dict, code: Optional[str] = None, scanned: Optional[str] = None) -> dict:
         row = _product_row(mapped, code)
-        await self._db(self.db.upsert_product(**row))
+        # The table keeps the old value of whatever is missing: a part of the numbers would mix two labels in one row.
+        whole = None not in mapped["per100g"].values()
+        await self._db(self.db.upsert_product(**row if whole else {**row, **dict.fromkeys(MACROS)}))
         return self._payload(row, cached=False, barcode=scanned)
 
     async def _zakaz_products(self, query: str, page: int, deadline: float) -> Tuple[list, bool]:

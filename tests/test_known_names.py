@@ -161,3 +161,16 @@ def test_a_picked_product_without_numbers_goes_the_same_way(api, upstreams, gemi
     assert (from_silpo["name"], from_silpo["source"]) == ("Лимон", "gemini")
     assert (unknown.status_code, unknown.json()["reason"], unknown.json()["name"]) == (404, "no_macros", "Невідоме")
     assert (gone.status_code, gone.json()) == (404, {"found": False, "slug": "silpo:s3", "reason": "not_found"})
+
+
+def test_an_incomplete_label_does_not_mix_with_the_stored_numbers(api, upstreams, db):
+    whole = silpo_product("s1", "Печиво", 200, 3, 2, 40)
+    upstreams.on("/products/s1", whole)
+    api.get("/v1/product?slug=silpo:s1")
+    upstreams.on("/products/s1", silpo_product("s1", "Печиво", 120))
+
+    now = api.get("/v1/product?slug=silpo:s1")
+
+    assert (now.status_code, now.json()["per100g"]["kcal"]) == (404, 120)
+    row = db.products["silpo:s1"]
+    assert (row["kcal"], row["protein"], row["fat"], row["carbs"]) == (200, 3, 2, 40)
