@@ -11,7 +11,6 @@ from zoneinfo import ZoneInfo
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
-from pydantic import BaseModel
 
 from app.auth import admin_token_matches, verify_bearer, verify_request_auth
 from app.config import get_settings
@@ -23,12 +22,12 @@ from app.image_backfill import ImageBackfiller
 from app.images import JPEG_MAGIC, MEDIA_TYPES, ImageStore, RecipeImageStore
 from app.lookup import Lookup, for_contract
 from app.off import OpenFoodFactsClient
+from app.shares import RecipeShare, parse_share
 from app.silpo import SilpoClient
 from app.varus import VarusClient
 from app.zakaz import ZakazClient
 
 SHARE_TTL_DAYS = 30
-MAX_SHARE_DISHES = 15
 NEW_CONTRACT = re.compile(r"[2-9]|[1-9][0-9]{1,3}")
 RECIPE_IMAGE_ID = re.compile(r"[A-Za-z0-9_-]{16,64}")
 APPLE_APP_SITE_ASSOCIATION = {
@@ -41,11 +40,6 @@ APPLE_APP_SITE_ASSOCIATION = {
         ]
     }
 }
-
-
-class RecipeShareIn(BaseModel):
-    v: int
-    d: list
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
@@ -283,16 +277,38 @@ async def emoji_backfill_status():
     }
 
 
-@app.post("/v1/recipe-share")
-async def create_recipe_share(body: RecipeShareIn, uid: str = Depends(current_user)):
-    if body.v != 1:
-        return JSONResponse({"error": "unsupported_version"}, status_code=400)
-    if not isinstance(body.d, list) or not (1 <= len(body.d) <= MAX_SHARE_DISHES):
+async def _body(request: Request, limit: int) -> Optional[bytes]:
+    """The body, or None as soon as it is known to be over the limit. A body as a parameter of the route would be read
+    whole, and before the token is checked."""
+    declared = request.headers.get("Content-Length", "")
+    if declared.isdecimal() and int(declared) > limit:
+        return None
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > limit:
+            return None
+    return bytes(body)
+
+
+SHARE_SCHEMA = {"requestBody": {"content": {"application/json": {"schema": RecipeShare.model_json_schema()}}}}
+
+
+@app.post("/v1/recipe-share", openapi_extra=SHARE_SCHEMA)
+async def create_recipe_share(request: Request, uid: str = Depends(current_user)):
+    data = await _body(request, settings.recipe_share_max_bytes)
+    if data is None:
+        return JSONResponse({"error": "payload_too_large"}, status_code=413)
+    try:
+        share = parse_share(data)
+    except ValueError:
         return JSONResponse({"error": "invalid_payload"}, status_code=400)
+    if share.v != 1:
+        return JSONResponse({"error": "unsupported_version"}, status_code=400)
     token = secrets.token_urlsafe(16)
     expires_at = datetime.now(timezone.utc) + timedelta(days=SHARE_TTL_DAYS)
-    await db.create_share(token, uid, body.v, json.dumps({"v": body.v, "d": body.d}), expires_at)
-    logger.info(f"📤 recipe-share created token={token} owner={uid} dishes={len(body.d)}")
+    await db.create_share(token, uid, share.v, json.dumps({"v": share.v, "d": share.d}), expires_at)
+    logger.info(f"📤 recipe-share created token={token} owner={uid} dishes={len(share.d)}")
     return {"token": token}
 
 
@@ -318,8 +334,8 @@ async def delete_owned_recipe_shares(uid: str = Depends(current_user)):
 
 @app.post("/v1/recipe-image")
 async def upload_recipe_image(request: Request, uid: str = Depends(current_user)):
-    data = await request.body()
-    if not data or len(data) > settings.recipe_image_max_bytes:
+    data = await _body(request, settings.recipe_image_max_bytes)
+    if not data:
         return JSONResponse({"error": "invalid_size"}, status_code=413)
     if not data.startswith(JPEG_MAGIC):
         return JSONResponse({"error": "jpeg_only"}, status_code=415)
