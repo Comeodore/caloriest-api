@@ -182,6 +182,16 @@ class FakeGemini:
 class Api:
     """Calls the app in process. Requests carry the admin token unless `headers` says otherwise."""
 
+    def run(self, scenario):
+        """Runs `scenario(client)`, for requests that overlap or follow each other in one running service."""
+
+        async def call():
+            transport = httpx.ASGITransport(app=main.app, raise_app_exceptions=False)
+            async with httpx.AsyncClient(transport=transport, base_url="http://api.test", headers=ADMIN) as client:
+                return await scenario(client)
+
+        return asyncio.run(call())
+
     def request(self, method, path, headers=None, **kwargs):
         async def call():
             transport = httpx.ASGITransport(app=main.app, raise_app_exceptions=False)

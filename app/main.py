@@ -200,8 +200,8 @@ async def barcode(ean: str):
 
 
 @app.get("/v1/ai", dependencies=[Depends(require_auth)])
-async def ai_lookup(q: str = Query(..., min_length=1)):
-    return _reply(await lookup.ai(q))
+async def ai_lookup(q: str = Query(..., min_length=1), refresh: bool = False):
+    return _reply(await lookup.ai(q, refresh))
 
 
 @app.get("/v1/image/{slug}")
