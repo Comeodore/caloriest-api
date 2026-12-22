@@ -5,6 +5,7 @@ import re
 import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Optional, Tuple
 from zoneinfo import ZoneInfo
 
@@ -339,13 +340,8 @@ async def delete_owned_recipe_shares(uid: str = Depends(current_user)):
     return {"deleted": deleted}
 
 
-@app.post("/v1/recipe-image")
-async def upload_recipe_image(request: Request, uid: str = Depends(current_user)):
-    data = await _body(request, settings.recipe_image_max_bytes)
-    if not data:
-        return JSONResponse({"error": "invalid_size"}, status_code=413)
-    if not data.startswith(JPEG_MAGIC):
-        return JSONResponse({"error": "jpeg_only"}, status_code=415)
+async def _add_recipe_image(uid: str, data: bytes, how: str):
+    """Keeps the photo as one more of the user's, within the quota."""
     count = await db.count_recipe_images_for_owner(uid)
     if count >= settings.recipe_image_max_per_user:
         return JSONResponse({"error": "image_quota_exceeded"}, status_code=429)
@@ -356,18 +352,40 @@ async def upload_recipe_image(request: Request, uid: str = Depends(current_user)
     except Exception:
         recipe_images.delete(image_id)
         raise
-    logger.info(f"📷 recipe-image uploaded bytes={len(data)}")
+    logger.info(f"📷 recipe-image {how} bytes={len(data)}")
     return {"id": image_id, "url": f"{settings.public_base_url}/v1/recipe-image/{image_id}"}
+
+
+async def _recipe_image_path(image_id: str) -> Optional[Path]:
+    if not RECIPE_IMAGE_ID.fullmatch(image_id) or not await db.recipe_image_exists(image_id):
+        return None
+    path = recipe_images.path_for(image_id)
+    return path if path.exists() else None
+
+
+@app.post("/v1/recipe-image")
+async def upload_recipe_image(request: Request, uid: str = Depends(current_user)):
+    data = await _body(request, settings.recipe_image_max_bytes)
+    if not data:
+        return JSONResponse({"error": "invalid_size"}, status_code=413)
+    if not data.startswith(JPEG_MAGIC):
+        return JSONResponse({"error": "jpeg_only"}, status_code=415)
+    return await _add_recipe_image(uid, data, "uploaded")
+
+
+@app.post("/v1/recipe-image/{image_id}/copy")
+async def copy_recipe_image(image_id: str, uid: str = Depends(current_user)):
+    """A copy of any photo for the caller, so that an imported recipe keeps its photo when the original is deleted."""
+    path = await _recipe_image_path(image_id)
+    if not path:
+        return JSONResponse({"found": False}, status_code=404)
+    return await _add_recipe_image(uid, path.read_bytes(), "copied")
 
 
 @app.get("/v1/recipe-image/{image_id}")
 async def recipe_image(image_id: str):
-    if not RECIPE_IMAGE_ID.fullmatch(image_id):
-        return JSONResponse({"found": False}, status_code=404)
-    if not await db.recipe_image_exists(image_id):
-        return JSONResponse({"found": False}, status_code=404)
-    path = recipe_images.path_for(image_id)
-    if not path.exists():
+    path = await _recipe_image_path(image_id)
+    if not path:
         return JSONResponse({"found": False}, status_code=404)
     return FileResponse(
         path,

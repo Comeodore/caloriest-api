@@ -23,6 +23,7 @@ ROUTES = [
     ("GET", f"/v1/recipe-image/{ID}", {}),
     ("DELETE", f"/v1/recipe-image/{ID}", {}),
     ("DELETE", "/v1/recipe-image", {}),
+    ("POST", f"/v1/recipe-image/{ID}/copy", {}),
 ]
 
 

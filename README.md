@@ -28,6 +28,7 @@ record for user data; this service is read-only food data + recipe-share tokens.
 - `GET /v1/barcode/{ean}` — zakaz store fan-out → VARUS → stored products → Open Food Facts → Gemini fallback → `404 {found:false}`.
 - `GET /v1/ai?q=` — Gemini grounded lookup, cached (`gemini_queries` alias).
 - `POST/GET/DELETE /v1/recipe-share[/{token}]` — recipe sharing (Postgres, 30-day TTL).
+- `POST/GET/DELETE /v1/recipe-image[/{id}]` — recipe photos; `POST /v1/recipe-image/{id}/copy` keeps a copy for the caller.
 - `GET /.well-known/apple-app-site-association`, `GET /r/{token}` — Universal Links.
 
 ## Dedupe

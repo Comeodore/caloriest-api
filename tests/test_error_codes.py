@@ -5,7 +5,8 @@ from conftest import ADMIN
 
 LOOKUPS = ["/v1/search?q=x", "/v1/product?slug=zakaz:1", "/v1/barcode/1", "/v1/ai?q=x"]
 OF_A_USER = [("POST", "/v1/recipe-share"), ("DELETE", "/v1/recipe-share"), ("POST", "/v1/recipe-image"),
-             ("DELETE", "/v1/recipe-image"), ("DELETE", "/v1/recipe-image/" + "a" * 22)]
+             ("DELETE", "/v1/recipe-image"), ("DELETE", "/v1/recipe-image/" + "a" * 22),
+             ("POST", "/v1/recipe-image/" + "a" * 22 + "/copy")]
 
 
 @pytest.mark.parametrize("path", LOOKUPS)
