@@ -207,6 +207,7 @@ def upstreams(monkeypatch):
 def db(monkeypatch):
     fake = FakeDatabase()
     monkeypatch.setattr(main, "db", fake)
+    monkeypatch.setattr(main.lookup, "db", fake)
     return fake
 
 
@@ -214,6 +215,7 @@ def db(monkeypatch):
 def gemini(monkeypatch):
     fake = FakeGemini()
     monkeypatch.setattr(main, "gemini", fake)
+    monkeypatch.setattr(main.lookup, "gemini", fake)
     return fake
 
 

@@ -5,7 +5,7 @@ import re
 import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, Query, Request
@@ -18,19 +18,16 @@ from app.config import get_settings
 from app.db import Database
 from app.emoji_backfill import EmojiBackfiller
 from app.firestore_client import FirestoreClient
-from app.gemini import GeminiClient, make_slug
+from app.gemini import GeminiClient
 from app.image_backfill import ImageBackfiller
 from app.images import JPEG_MAGIC, MEDIA_TYPES, ImageStore, RecipeImageStore
-from app.merge import merge_results
-from app.nutrition import alcohol_limit, macros_consistent, resolve_zero_macro
+from app.lookup import Lookup
 from app.off import OpenFoodFactsClient
 from app.silpo import SilpoClient
-from app.text import strip_brand_from_name, strip_pack_size
-from app.zakaz import ZakazClient, gtin14
+from app.zakaz import ZakazClient
 
 SHARE_TTL_DAYS = 30
 MAX_SHARE_DISHES = 15
-PRODUCT_CODE = re.compile(r"[A-Za-z0-9-]{1,64}")
 RECIPE_IMAGE_ID = re.compile(r"[A-Za-z0-9_-]{16,64}")
 APPLE_APP_SITE_ASSOCIATION = {
     "applinks": {
@@ -68,6 +65,7 @@ off = OpenFoodFactsClient(settings.http_timeout_seconds)
 images = ImageStore(settings.image_cache_dir, settings.http_timeout_seconds)
 recipe_images = RecipeImageStore(settings.recipe_image_dir)
 gemini = GeminiClient(settings.gemini_api_key, settings.gemini_model)
+lookup = Lookup(settings, db, zakaz, silpo, off, gemini)
 firestore_client = FirestoreClient(settings.firebase_project_id)
 emoji_gemini = (
     GeminiClient(settings.gemini_api_key, settings.backfill_gemini_model)
@@ -167,260 +165,6 @@ async def swagger_docs(token: Optional[str] = Query(None)):
     return get_swagger_ui_html(openapi_url=f"/openapi.json?token={token}", title="Caloriest API")
 
 
-def _num(v) -> Optional[float]:
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return None
-
-
-def _coerce_is_liquid(is_liquid, unit):
-    u = (unit or "").strip().lower()
-    if u in ("мл", "ml", "л", "l"):
-        return True
-    if u in ("г", "g", "гр", "кг", "kg"):
-        return False
-    return is_liquid
-
-
-def _unit_for(is_liquid) -> Optional[str]:
-    if is_liquid is True:
-        return "ml"
-    if is_liquid is False:
-        return "g"
-    return None
-
-
-SERVING_MAX_LIQUID = 600.0
-SERVING_MAX_SOLID = 300.0
-
-
-def _default_serving(is_liquid, pack_size) -> Optional[float]:
-    if not pack_size or pack_size <= 0:
-        return None
-    limit = SERVING_MAX_LIQUID if is_liquid else SERVING_MAX_SOLID
-    return pack_size if pack_size <= limit else None
-
-
-def _search_item(u: dict) -> dict:
-    per100g = u.get("per100g") or {}
-    return {
-        "slug": u["slug"],
-        "name": u["name"],
-        "brand": u["brand"],
-        "kcal100": u["kcal100"],
-        "protein100": per100g.get("protein"),
-        "fat100": per100g.get("fat"),
-        "carbs100": per100g.get("carbs"),
-        "isLiquid": u["isLiquid"],
-        "unit": _unit_for(u["isLiquid"]),
-        "defaultServingG": _default_serving(u["isLiquid"], u.get("packSize")),
-        "source": u["source"],
-        "imageURL": u.get("imageURL"),
-    }
-
-
-def _proxy_image_url(slug: Optional[str], upstream: Optional[str]) -> Optional[str]:
-    if not slug or not upstream:
-        return None
-    return f"{settings.public_base_url}/v1/image/{slug}"
-
-
-def _payload(row: dict, cached: bool, found: bool = True, barcode: Optional[str] = None, query: Optional[str] = None) -> dict:
-    out = {
-        "found": found,
-        "cached": cached,
-        "source": row.get("source") or "unknown",
-        "barcode": barcode if barcode is not None else row.get("barcode"),
-        "slug": row.get("slug"),
-        "name": strip_pack_size(strip_brand_from_name(row.get("name"), row.get("brand"))),
-        "brand": row.get("brand"),
-        "isLiquid": _coerce_is_liquid(row.get("is_liquid"), row.get("unit")),
-        "unit": row.get("unit"),
-        "defaultServingG": row.get("default_serving_g"),
-        "servingName": row.get("serving_name"),
-        "emoji": row.get("emoji"),
-        "imageURL": _proxy_image_url(row.get("slug"), row.get("image_url")),
-        "per100g": {
-            "kcal": row.get("kcal"),
-            "protein": row.get("protein"),
-            "fat": row.get("fat"),
-            "carbs": row.get("carbs"),
-        },
-    }
-    if query is not None:
-        out["query"] = query
-    return out
-
-
-def _slug_for(mapped: dict) -> str:
-    prov = mapped["provenance"]
-    if prov == "silpo":
-        return f"silpo:{mapped['id']}"
-    return f"{prov}:{mapped['ean']}"
-
-
-def _payload_from_mapped(mapped: dict, barcode: Optional[str] = None) -> dict:
-    liq = mapped.get("isLiquid")
-    p = mapped["per100g"]
-    slug = _slug_for(mapped)
-    return {
-        "found": True,
-        "cached": False,
-        "source": mapped["provenance"],
-        "barcode": barcode if barcode is not None else mapped.get("ean"),
-        "slug": slug,
-        "name": strip_pack_size(strip_brand_from_name(mapped.get("name"), mapped.get("brand"))),
-        "brand": mapped.get("brand"),
-        "isLiquid": _coerce_is_liquid(liq, _unit_for(liq)),
-        "unit": _unit_for(liq),
-        "defaultServingG": _default_serving(liq, mapped.get("packSize")),
-        "servingName": None,
-        "emoji": None,
-        "imageURL": _proxy_image_url(slug, mapped.get("imageURL")),
-        "per100g": {
-            "kcal": p.get("kcal"),
-            "protein": p.get("protein"),
-            "fat": p.get("fat"),
-            "carbs": p.get("carbs"),
-        },
-    }
-
-
-def _mapped_consistent(mapped: dict, label: str) -> bool:
-    p = mapped["per100g"]
-    alcohol = mapped.get("alcohol") or 0.0
-    ok, expected = macros_consistent(
-        p.get("kcal"), p.get("protein"), p.get("fat"), p.get("carbs"),
-        alcohol=alcohol, alcohol_up_to=0.0 if alcohol else alcohol_limit(mapped.get("name")),
-    )
-    if not ok:
-        logger.warning(
-            f"⚠️ atwater gate: {label} '{mapped.get('name')}' kcal={p.get('kcal')} vs expected≈{expected} — inconsistent"
-        )
-    return ok
-
-
-async def _upsert_gemini_product(data: dict, barcode: Optional[str]) -> dict:
-    is_liquid = bool(data.get("is_liquid"))
-    slug = make_slug(data.get("brand"), data.get("product_name"))
-    per100 = {
-        "kcal": _num(data.get("calories")),
-        "protein": _num(data.get("protein")),
-        "fat": _num(data.get("fat")),
-        "carbs": _num(data.get("carbs")),
-    }
-    resolve_zero_macro(per100)
-    return await db.upsert_product(
-        slug,
-        data.get("product_name"),
-        data.get("brand"),
-        per100["kcal"],
-        per100["protein"],
-        per100["fat"],
-        per100["carbs"],
-        barcode=barcode if barcode is not None else data.get("barcode"),
-        is_liquid=is_liquid,
-        unit="ml" if is_liquid else "g",
-        source="gemini",
-        default_serving_g=_num(data.get("serving_g")),
-        serving_name=data.get("serving_name"),
-        emoji=data.get("emoji"),
-    )
-
-
-def _gemini_data_usable(data: dict, label: str) -> bool:
-    if not data.get("found") or _num(data.get("calories")) is None:
-        return False
-    ok, expected = macros_consistent(
-        _num(data.get("calories")), _num(data.get("protein")), _num(data.get("fat")), _num(data.get("carbs")),
-        alcohol_up_to=alcohol_limit(data.get("product_name")),
-    )
-    if not ok:
-        logger.warning(
-            f"⚠️ atwater gate: {label} '{data.get('product_name')}' kcal={data.get('calories')} vs expected≈{expected} — rejected"
-        )
-    return ok
-
-
-async def _off_reresolve_via_gemini(mapped: dict, ean: str) -> Optional[dict]:
-    if not gemini.enabled:
-        return None
-    name = mapped.get("name") or ""
-    brand = mapped.get("brand") or ""
-    query = f"{brand} {name}".strip()
-    if not query:
-        return None
-    logger.info(f"🔁 OFF nutrition inconsistent for {ean}, re-resolving via gemini by name '{query}'")
-    try:
-        data = await gemini.lookup(query)
-    except Exception as e:
-        logger.warning(f"⚠️ gemini re-resolve '{query}' error: {e}")
-        return None
-    if not _gemini_data_usable(data, "gemini re-resolve"):
-        return None
-    if not data.get("product_name"):
-        data["product_name"] = name
-    if not data.get("brand") and brand:
-        data["brand"] = brand
-    return await _upsert_gemini_product(data, barcode=ean)
-
-
-def _alias_fresh(alias: dict) -> bool:
-    created = alias.get("created_at")
-    if created is None:
-        return False
-    return created > datetime.now(timezone.utc) - timedelta(days=settings.gemini_neg_cache_days)
-
-
-async def _gemini_barcode_lookup(ean: str) -> Optional[dict]:
-    alias_key = f"barcode:{ean}"
-    alias = await db.get_query_alias(alias_key)
-    if alias:
-        if alias["found"] and alias["slug"]:
-            row = await db.get_product(alias["slug"])
-            if row:
-                return row
-        elif not alias["found"] and _alias_fresh(alias):
-            return None
-    if not gemini.enabled:
-        return None
-    try:
-        data = await gemini.lookup_barcode(ean)
-    except Exception as e:
-        logger.warning(f"⚠️ gemini barcode {ean} error: {e}")
-        return None
-    if not _gemini_data_usable(data, "gemini barcode"):
-        await db.set_query_alias(alias_key, None, found=False)
-        return None
-    row = await _upsert_gemini_product(data, barcode=ean)
-    await db.set_query_alias(alias_key, row["slug"], found=True)
-    return row
-
-
-async def _persist_selected(mapped: dict, barcode: Optional[str] = None) -> None:
-    liq = mapped.get("isLiquid")
-    p = mapped["per100g"]
-    try:
-        await db.upsert_product(
-            _slug_for(mapped),
-            mapped.get("name"),
-            mapped.get("brand"),
-            p.get("kcal"),
-            p.get("protein"),
-            p.get("fat"),
-            p.get("carbs"),
-            barcode=barcode if barcode is not None else mapped.get("ean"),
-            is_liquid=liq,
-            unit=_unit_for(liq),
-            source=mapped["provenance"],
-            default_serving_g=_default_serving(liq, mapped.get("packSize")),
-            image_url=mapped.get("imageLargeURL") or mapped.get("imageURL"),
-        )
-    except Exception as e:
-        logger.warning(f"⚠️ persist selected {_slug_for(mapped)} error: {e}")
-
-
 @app.get("/healthz")
 async def healthz():
     try:
@@ -435,127 +179,29 @@ async def status():
     return {"service": "caloriest-api", "db": await db.count()}
 
 
+def _reply(answer: Tuple[int, dict]) -> JSONResponse:
+    status_code, body = answer
+    return JSONResponse(body, status_code=status_code)
+
+
 @app.get("/v1/search", dependencies=[Depends(require_auth)])
 async def search(q: str = Query(..., min_length=1), page: int = 0):
-    query = q.strip()
-    if page and page > 0:
-        zres = await zakaz.search(query, settings.zakaz_search_limit, page=page)
-        merged = merge_results(zres, [])
-    else:
-        zres, slist = await asyncio.gather(
-            zakaz.search(query, settings.zakaz_search_limit),
-            silpo.search(query, settings.silpo_search_limit),
-        )
-        senr = await silpo.enrich(slist, settings.silpo_enrich_top_k)
-        merged = merge_results(zres, senr)
-
-    items = [_search_item(u) for u in merged]
-    return {"query": q, "page": page, "count": len(items), "items": items}
+    return _reply(await lookup.search(q, page))
 
 
 @app.get("/v1/product", dependencies=[Depends(require_auth)])
 async def product(slug: str):
-    source, _, code = slug.partition(":")
-    if not PRODUCT_CODE.fullmatch(code):
-        return JSONResponse({"found": False, "slug": slug, "reason": "unknown_slug"}, status_code=404)
-
-    if source in ("zakaz", "off"):
-        mapped = await zakaz.barcode(code)
-        if mapped:
-            await _persist_selected(mapped)
-            return _payload_from_mapped(mapped)
-        mapped = await off.barcode(code)
-        if mapped:
-            if _mapped_consistent(mapped, "off"):
-                await _persist_selected(mapped)
-                return _payload_from_mapped(mapped)
-            row = await _off_reresolve_via_gemini(mapped, gtin14(code))
-            if row:
-                return _payload(row, cached=False)
-        return JSONResponse({"found": False, "slug": slug, "reason": "not_found"}, status_code=404)
-
-    if source == "silpo":
-        det = await silpo.detail(code)
-        if not det or not det["hasNutrition"]:
-            return JSONResponse({"found": False, "slug": slug, "reason": "no_macros"}, status_code=404)
-        await _persist_selected(det)
-        return _payload_from_mapped(det)
-
-    return JSONResponse({"found": False, "slug": slug, "reason": "unknown_slug"}, status_code=404)
+    return _reply(await lookup.product(slug))
 
 
 @app.get("/v1/barcode/{ean}", dependencies=[Depends(require_auth)])
 async def barcode(ean: str):
-    ean = gtin14(ean)
-    if not PRODUCT_CODE.fullmatch(ean):
-        return JSONResponse({"found": False, "barcode": ean}, status_code=404)
-    mapped = await zakaz.barcode(ean)
-    if mapped:
-        await _persist_selected(mapped, barcode=ean)
-        return _payload_from_mapped(mapped, barcode=ean)
-    mapped = await off.barcode(ean)
-    if mapped:
-        if _mapped_consistent(mapped, "off"):
-            await _persist_selected(mapped, barcode=ean)
-            return _payload_from_mapped(mapped, barcode=ean)
-        row = await _off_reresolve_via_gemini(mapped, ean)
-        if row:
-            return _payload(row, cached=False, barcode=ean)
-        return JSONResponse({"found": False, "barcode": ean, "reason": "inconsistent_macros"}, status_code=404)
-    row = await _gemini_barcode_lookup(ean)
-    if row:
-        return _payload(row, cached=False, barcode=ean)
-    return JSONResponse({"found": False, "barcode": ean}, status_code=404)
+    return _reply(await lookup.barcode(ean))
 
 
 @app.get("/v1/ai", dependencies=[Depends(require_auth)])
 async def ai_lookup(q: str = Query(..., min_length=1)):
-    if not gemini.enabled:
-        return JSONResponse({"found": False, "query": q, "reason": "ai_disabled"}, status_code=503)
-
-    qn = q.strip().lower()
-    if not qn:
-        return JSONResponse({"found": False, "query": q, "reason": "empty_query"}, status_code=400)
-
-    alias = await db.get_query_alias(qn)
-    if alias and alias["found"] and alias["slug"]:
-        row = await db.get_product(alias["slug"])
-        if row:
-            return _payload(row, cached=True, query=q)
-
-    try:
-        data = await gemini.lookup(q)
-    except Exception as e:
-        msg = str(e)
-        if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
-            logger.warning(f"⚠️ gemini '{q}' rate-limited")
-            return JSONResponse({"found": False, "query": q, "reason": "ai_rate_limited"}, status_code=429)
-        logger.warning(f"⚠️ gemini '{q}' error: {e}")
-        return JSONResponse({"found": False, "query": q, "reason": "ai_error"}, status_code=502)
-
-    if not _gemini_data_usable(data, "gemini ai"):
-        return JSONResponse({"found": False, "query": q, "reason": "no_macros"}, status_code=404)
-
-    is_liquid = bool(data.get("is_liquid"))
-    slug = make_slug(data.get("brand"), data.get("product_name"))
-    row = await db.upsert_product(
-        slug,
-        data.get("product_name"),
-        data.get("brand"),
-        _num(data.get("calories")),
-        _num(data.get("protein")),
-        _num(data.get("fat")),
-        _num(data.get("carbs")),
-        barcode=data.get("barcode"),
-        is_liquid=is_liquid,
-        unit="ml" if is_liquid else "g",
-        source="gemini",
-        default_serving_g=_num(data.get("serving_g")),
-        serving_name=data.get("serving_name"),
-        emoji=data.get("emoji"),
-    )
-    await db.set_query_alias(qn, slug, found=True)
-    return _payload(row, cached=False, query=q)
+    return _reply(await lookup.ai(q))
 
 
 @app.get("/v1/image/{slug}")

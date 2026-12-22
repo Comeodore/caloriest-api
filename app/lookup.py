@@ -1,0 +1,363 @@
+import asyncio
+import logging
+import re
+from datetime import datetime, timedelta, timezone
+from typing import Optional, Tuple
+
+from app.gemini import make_slug
+from app.merge import merge_results
+from app.nutrition import alcohol_limit, macros_consistent, resolve_zero_macro
+from app.text import strip_brand_from_name, strip_pack_size
+from app.zakaz import gtin14
+
+logger = logging.getLogger(__name__)
+
+PRODUCT_CODE = re.compile(r"[A-Za-z0-9-]{1,64}")
+
+
+def _num(v) -> Optional[float]:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _coerce_is_liquid(is_liquid, unit):
+    u = (unit or "").strip().lower()
+    if u in ("мл", "ml", "л", "l"):
+        return True
+    if u in ("г", "g", "гр", "кг", "kg"):
+        return False
+    return is_liquid
+
+
+def _unit_for(is_liquid) -> Optional[str]:
+    if is_liquid is True:
+        return "ml"
+    if is_liquid is False:
+        return "g"
+    return None
+
+
+SERVING_MAX_LIQUID = 600.0
+SERVING_MAX_SOLID = 300.0
+
+
+def _default_serving(is_liquid, pack_size) -> Optional[float]:
+    if not pack_size or pack_size <= 0:
+        return None
+    limit = SERVING_MAX_LIQUID if is_liquid else SERVING_MAX_SOLID
+    return pack_size if pack_size <= limit else None
+
+
+def _search_item(u: dict) -> dict:
+    per100g = u.get("per100g") or {}
+    return {
+        "slug": u["slug"],
+        "name": u["name"],
+        "brand": u["brand"],
+        "kcal100": u["kcal100"],
+        "protein100": per100g.get("protein"),
+        "fat100": per100g.get("fat"),
+        "carbs100": per100g.get("carbs"),
+        "isLiquid": u["isLiquid"],
+        "unit": _unit_for(u["isLiquid"]),
+        "defaultServingG": _default_serving(u["isLiquid"], u.get("packSize")),
+        "source": u["source"],
+        "imageURL": u.get("imageURL"),
+    }
+
+
+def _slug_for(mapped: dict) -> str:
+    prov = mapped["provenance"]
+    if prov == "silpo":
+        return f"silpo:{mapped['id']}"
+    return f"{prov}:{mapped['ean']}"
+
+
+def _product_row(mapped: dict, barcode: Optional[str] = None) -> dict:
+    """The products row of what a shop or Open Food Facts answered."""
+    liq = mapped.get("isLiquid")
+    return {
+        "slug": _slug_for(mapped),
+        "name": mapped.get("name"),
+        "brand": mapped.get("brand"),
+        **mapped["per100g"],
+        "barcode": barcode if barcode is not None else mapped.get("ean"),
+        "is_liquid": liq,
+        "unit": _unit_for(liq),
+        "source": mapped["provenance"],
+        "default_serving_g": _default_serving(liq, mapped.get("packSize")),
+        "image_url": mapped.get("imageLargeURL") or mapped.get("imageURL"),
+    }
+
+
+def _mapped_consistent(mapped: dict, label: str) -> bool:
+    p = mapped["per100g"]
+    alcohol = mapped.get("alcohol") or 0.0
+    ok, expected = macros_consistent(
+        p.get("kcal"), p.get("protein"), p.get("fat"), p.get("carbs"),
+        alcohol=alcohol, alcohol_up_to=0.0 if alcohol else alcohol_limit(mapped.get("name")),
+    )
+    if not ok:
+        logger.warning(
+            f"⚠️ atwater gate: {label} '{mapped.get('name')}' kcal={p.get('kcal')} vs expected≈{expected} — inconsistent"
+        )
+    return ok
+
+
+def _gemini_data_usable(data: dict, label: str) -> bool:
+    if not data.get("found") or _num(data.get("calories")) is None:
+        return False
+    ok, expected = macros_consistent(
+        _num(data.get("calories")), _num(data.get("protein")), _num(data.get("fat")), _num(data.get("carbs")),
+        alcohol_up_to=alcohol_limit(data.get("product_name")),
+    )
+    if not ok:
+        logger.warning(
+            f"⚠️ atwater gate: {label} '{data.get('product_name')}' kcal={data.get('calories')} vs expected≈{expected} — rejected"
+        )
+    return ok
+
+
+class Lookup:
+    """Search, product, barcode and AI lookups over all sources. Each answers with an HTTP status and a body."""
+
+    def __init__(self, settings, db, zakaz, silpo, off, gemini):
+        self.settings = settings
+        self.db = db
+        self.zakaz = zakaz
+        self.silpo = silpo
+        self.off = off
+        self.gemini = gemini
+
+    def _proxy_image_url(self, slug: Optional[str], upstream: Optional[str]) -> Optional[str]:
+        if not slug or not upstream:
+            return None
+        return f"{self.settings.public_base_url}/v1/image/{slug}"
+
+    def _payload(self, row: dict, cached: bool, found: bool = True, barcode: Optional[str] = None, query: Optional[str] = None) -> dict:
+        out = {
+            "found": found,
+            "cached": cached,
+            "source": row.get("source") or "unknown",
+            "barcode": barcode if barcode is not None else row.get("barcode"),
+            "slug": row.get("slug"),
+            "name": strip_pack_size(strip_brand_from_name(row.get("name"), row.get("brand"))),
+            "brand": row.get("brand"),
+            "isLiquid": _coerce_is_liquid(row.get("is_liquid"), row.get("unit")),
+            "unit": row.get("unit"),
+            "defaultServingG": row.get("default_serving_g"),
+            "servingName": row.get("serving_name"),
+            "emoji": row.get("emoji"),
+            "imageURL": self._proxy_image_url(row.get("slug"), row.get("image_url")),
+            "per100g": {
+                "kcal": row.get("kcal"),
+                "protein": row.get("protein"),
+                "fat": row.get("fat"),
+                "carbs": row.get("carbs"),
+            },
+        }
+        if query is not None:
+            out["query"] = query
+        return out
+
+    def _alias_fresh(self, alias: dict) -> bool:
+        created = alias.get("created_at")
+        if created is None:
+            return False
+        return created > datetime.now(timezone.utc) - timedelta(days=self.settings.gemini_neg_cache_days)
+
+    async def _upsert_gemini_product(self, data: dict, barcode: Optional[str]) -> dict:
+        is_liquid = bool(data.get("is_liquid"))
+        slug = make_slug(data.get("brand"), data.get("product_name"))
+        per100 = {
+            "kcal": _num(data.get("calories")),
+            "protein": _num(data.get("protein")),
+            "fat": _num(data.get("fat")),
+            "carbs": _num(data.get("carbs")),
+        }
+        resolve_zero_macro(per100)
+        return await self.db.upsert_product(
+            slug,
+            data.get("product_name"),
+            data.get("brand"),
+            per100["kcal"],
+            per100["protein"],
+            per100["fat"],
+            per100["carbs"],
+            barcode=barcode if barcode is not None else data.get("barcode"),
+            is_liquid=is_liquid,
+            unit="ml" if is_liquid else "g",
+            source="gemini",
+            default_serving_g=_num(data.get("serving_g")),
+            serving_name=data.get("serving_name"),
+            emoji=data.get("emoji"),
+        )
+
+    async def _off_reresolve_via_gemini(self, mapped: dict, ean: str) -> Optional[dict]:
+        if not self.gemini.enabled:
+            return None
+        name = mapped.get("name") or ""
+        brand = mapped.get("brand") or ""
+        query = f"{brand} {name}".strip()
+        if not query:
+            return None
+        logger.info(f"🔁 OFF nutrition inconsistent for {ean}, re-resolving via gemini by name '{query}'")
+        try:
+            data = await self.gemini.lookup(query)
+        except Exception as e:
+            logger.warning(f"⚠️ gemini re-resolve '{query}' error: {e}")
+            return None
+        if not _gemini_data_usable(data, "gemini re-resolve"):
+            return None
+        if not data.get("product_name"):
+            data["product_name"] = name
+        if not data.get("brand") and brand:
+            data["brand"] = brand
+        return await self._upsert_gemini_product(data, barcode=ean)
+
+    async def _gemini_barcode_lookup(self, ean: str) -> Optional[dict]:
+        alias_key = f"barcode:{ean}"
+        alias = await self.db.get_query_alias(alias_key)
+        if alias:
+            if alias["found"] and alias["slug"]:
+                row = await self.db.get_product(alias["slug"])
+                if row:
+                    return row
+            elif not alias["found"] and self._alias_fresh(alias):
+                return None
+        if not self.gemini.enabled:
+            return None
+        try:
+            data = await self.gemini.lookup_barcode(ean)
+        except Exception as e:
+            logger.warning(f"⚠️ gemini barcode {ean} error: {e}")
+            return None
+        if not _gemini_data_usable(data, "gemini barcode"):
+            await self.db.set_query_alias(alias_key, None, found=False)
+            return None
+        row = await self._upsert_gemini_product(data, barcode=ean)
+        await self.db.set_query_alias(alias_key, row["slug"], found=True)
+        return row
+
+    async def _save(self, row: dict) -> None:
+        try:
+            await self.db.upsert_product(**row)
+        except Exception as e:
+            logger.warning(f"⚠️ save {row['slug']} error: {e}")
+
+    async def _selected(self, mapped: dict, barcode: Optional[str] = None) -> dict:
+        row = _product_row(mapped, barcode)
+        await self._save(row)
+        return self._payload(row, cached=False)
+
+    async def search(self, q: str, page: int) -> Tuple[int, dict]:
+        query = q.strip()
+        if page and page > 0:
+            zres = await self.zakaz.search(query, self.settings.zakaz_search_limit, page=page)
+            merged = merge_results(zres, [])
+        else:
+            zres, slist = await asyncio.gather(
+                self.zakaz.search(query, self.settings.zakaz_search_limit),
+                self.silpo.search(query, self.settings.silpo_search_limit),
+            )
+            senr = await self.silpo.enrich(slist, self.settings.silpo_enrich_top_k)
+            merged = merge_results(zres, senr)
+
+        items = [_search_item(u) for u in merged]
+        return 200, {"query": q, "page": page, "count": len(items), "items": items}
+
+    async def product(self, slug: str) -> Tuple[int, dict]:
+        source, _, code = slug.partition(":")
+        if not PRODUCT_CODE.fullmatch(code):
+            return 404, {"found": False, "slug": slug, "reason": "unknown_slug"}
+
+        if source in ("zakaz", "off"):
+            mapped = await self.zakaz.barcode(code)
+            if mapped:
+                return 200, await self._selected(mapped)
+            mapped = await self.off.barcode(code)
+            if mapped:
+                if _mapped_consistent(mapped, "off"):
+                    return 200, await self._selected(mapped)
+                row = await self._off_reresolve_via_gemini(mapped, gtin14(code))
+                if row:
+                    return 200, self._payload(row, cached=False)
+            return 404, {"found": False, "slug": slug, "reason": "not_found"}
+
+        if source == "silpo":
+            det = await self.silpo.detail(code)
+            if not det or not det["hasNutrition"]:
+                return 404, {"found": False, "slug": slug, "reason": "no_macros"}
+            return 200, await self._selected(det)
+
+        return 404, {"found": False, "slug": slug, "reason": "unknown_slug"}
+
+    async def barcode(self, ean: str) -> Tuple[int, dict]:
+        ean = gtin14(ean)
+        if not PRODUCT_CODE.fullmatch(ean):
+            return 404, {"found": False, "barcode": ean}
+        mapped = await self.zakaz.barcode(ean)
+        if mapped:
+            return 200, await self._selected(mapped, barcode=ean)
+        mapped = await self.off.barcode(ean)
+        if mapped:
+            if _mapped_consistent(mapped, "off"):
+                return 200, await self._selected(mapped, barcode=ean)
+            row = await self._off_reresolve_via_gemini(mapped, ean)
+            if row:
+                return 200, self._payload(row, cached=False, barcode=ean)
+            return 404, {"found": False, "barcode": ean, "reason": "inconsistent_macros"}
+        row = await self._gemini_barcode_lookup(ean)
+        if row:
+            return 200, self._payload(row, cached=False, barcode=ean)
+        return 404, {"found": False, "barcode": ean}
+
+    async def ai(self, q: str) -> Tuple[int, dict]:
+        if not self.gemini.enabled:
+            return 503, {"found": False, "query": q, "reason": "ai_disabled"}
+
+        qn = q.strip().lower()
+        if not qn:
+            return 400, {"found": False, "query": q, "reason": "empty_query"}
+
+        alias = await self.db.get_query_alias(qn)
+        if alias and alias["found"] and alias["slug"]:
+            row = await self.db.get_product(alias["slug"])
+            if row:
+                return 200, self._payload(row, cached=True, query=q)
+
+        try:
+            data = await self.gemini.lookup(q)
+        except Exception as e:
+            msg = str(e)
+            if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+                logger.warning(f"⚠️ gemini '{q}' rate-limited")
+                return 429, {"found": False, "query": q, "reason": "ai_rate_limited"}
+            logger.warning(f"⚠️ gemini '{q}' error: {e}")
+            return 502, {"found": False, "query": q, "reason": "ai_error"}
+
+        if not _gemini_data_usable(data, "gemini ai"):
+            return 404, {"found": False, "query": q, "reason": "no_macros"}
+
+        is_liquid = bool(data.get("is_liquid"))
+        slug = make_slug(data.get("brand"), data.get("product_name"))
+        row = await self.db.upsert_product(
+            slug,
+            data.get("product_name"),
+            data.get("brand"),
+            _num(data.get("calories")),
+            _num(data.get("protein")),
+            _num(data.get("fat")),
+            _num(data.get("carbs")),
+            barcode=data.get("barcode"),
+            is_liquid=is_liquid,
+            unit="ml" if is_liquid else "g",
+            source="gemini",
+            default_serving_g=_num(data.get("serving_g")),
+            serving_name=data.get("serving_name"),
+            emoji=data.get("emoji"),
+        )
+        await self.db.set_query_alias(qn, slug, found=True)
+        return 200, self._payload(row, cached=False, query=q)
