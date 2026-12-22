@@ -6,19 +6,15 @@ from typing import Optional
 import httpx
 
 from app.nutrition import resolve_zero_macro, usable_label
-from app.sources import Found, SourceUnavailable, drop, get_json
+from app.sources import Found, SourceUnavailable, drop, get_json, gtin14
 
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://stores-api.zakaz.ua"
+NOVUS_STORE = "482010105"
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"
 _NUM = re.compile(r"[-+]?\d+(?:[.,]\d+)?")
 _LIQUID_UNIT = re.compile(r"\b(мл|ml|л|l)\b", re.IGNORECASE)
-
-
-def gtin14(code) -> str:
-    c = (code or "").strip()
-    return c.zfill(14) if c.isdigit() and len(c) <= 14 else c
 
 
 def _num(v) -> Optional[float]:
@@ -143,10 +139,11 @@ class ZakazClient:
         """Asks every store at once. The first one in their order that has the product complete gives the answer."""
         code = gtin14(ean)
         gate = "hasNutrition" if require_macros else "hasEnergy"
-        found = Found(asked=len(self._barcode_stores))
-        tasks = [asyncio.create_task(self._product_in_store(store_id, code)) for store_id in self._barcode_stores]
+        stores = [NOVUS_STORE] if code.startswith("novus") else self._barcode_stores
+        found = Found(asked=len(stores))
+        tasks = [asyncio.create_task(self._product_in_store(store_id, code)) for store_id in stores]
         try:
-            for store_id, task in zip(self._barcode_stores, tasks):
+            for store_id, task in zip(stores, tasks):
                 try:
                     mapped = await task
                 except Exception as e:

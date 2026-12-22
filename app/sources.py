@@ -30,6 +30,34 @@ async def get_json(client: httpx.AsyncClient, path: str, timeout: float, params:
     return data
 
 
+def gtin14(code) -> str:
+    c = (code or "").strip()
+    return c.zfill(14) if c.isdigit() and len(c) <= 14 else c
+
+
+def has_check_digit(code: str) -> bool:
+    """Whether the last digit of a GTIN-14 is the check digit of the others."""
+    return sum(int(d) * (3 if i % 2 == 0 else 1) for i, d in enumerate(code)) % 10 == 0
+
+
+def is_internal(code: str) -> bool:
+    """Whether a code from gtin14() is one a shop gave its own goods: outside that shop it means something else."""
+    if not code.isdigit():
+        return True
+    if len(code) != 14:
+        return False
+    if code.startswith("000000"):  # EAN-8
+        return code[6] == "2"
+    return code[1] == "2" or code[1:3] in ("02", "04")
+
+
+def weighed_code(code: str) -> Optional[str]:
+    """The zakaz code of what a Novus scale label from gtin14() is stuck on. Its digits 8 to 12 are the weight."""
+    if len(code) == 14 and code.startswith("028") and code.isdigit() and has_check_digit(code):
+        return f"novus0{code[1:8]}000000"
+    return None
+
+
 @dataclass
 class Found:
     """What a source with several stores knows about one product."""
