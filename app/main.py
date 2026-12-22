@@ -160,6 +160,11 @@ def require_auth(
     verify_request_auth(authorization, x_admin_token, settings.firebase_project_id, settings.admin_token)
 
 
+def current_user(authorization: Optional[str] = Header(None)) -> str:
+    """The uid of the caller. Not async, so FastAPI runs it in a thread: the check can download Google's keys."""
+    return verify_bearer(authorization, settings.firebase_project_id)
+
+
 def require_admin(x_admin_token: Optional[str] = Header(None)) -> None:
     if not admin_token_matches(x_admin_token, settings.admin_token):
         raise HTTPException(status_code=401, detail="unauthorized")
@@ -279,8 +284,7 @@ async def emoji_backfill_status():
 
 
 @app.post("/v1/recipe-share")
-async def create_recipe_share(body: RecipeShareIn, authorization: Optional[str] = Header(None)):
-    uid = verify_bearer(authorization, settings.firebase_project_id)
+async def create_recipe_share(body: RecipeShareIn, uid: str = Depends(current_user)):
     if body.v != 1:
         return JSONResponse({"error": "unsupported_version"}, status_code=400)
     if not isinstance(body.d, list) or not (1 <= len(body.d) <= MAX_SHARE_DISHES):
@@ -306,16 +310,14 @@ async def get_recipe_share(token: str):
 
 
 @app.delete("/v1/recipe-share")
-async def delete_owned_recipe_shares(authorization: Optional[str] = Header(None)):
-    uid = verify_bearer(authorization, settings.firebase_project_id)
+async def delete_owned_recipe_shares(uid: str = Depends(current_user)):
     deleted = await db.delete_shares_for_owner(uid)
     logger.info(f"🗑️ recipe-shares purged owner={uid} count={deleted}")
     return {"deleted": deleted}
 
 
 @app.post("/v1/recipe-image")
-async def upload_recipe_image(request: Request, authorization: Optional[str] = Header(None)):
-    uid = verify_bearer(authorization, settings.firebase_project_id)
+async def upload_recipe_image(request: Request, uid: str = Depends(current_user)):
     data = await request.body()
     if not data or len(data) > settings.recipe_image_max_bytes:
         return JSONResponse({"error": "invalid_size"}, status_code=413)
@@ -352,8 +354,7 @@ async def recipe_image(image_id: str):
 
 
 @app.delete("/v1/recipe-image/{image_id}")
-async def delete_recipe_image(image_id: str, authorization: Optional[str] = Header(None)):
-    uid = verify_bearer(authorization, settings.firebase_project_id)
+async def delete_recipe_image(image_id: str, uid: str = Depends(current_user)):
     if not RECIPE_IMAGE_ID.fullmatch(image_id):
         return JSONResponse({"error": "invalid_id"}, status_code=400)
     deleted = await db.delete_recipe_image(image_id, uid)
@@ -364,8 +365,7 @@ async def delete_recipe_image(image_id: str, authorization: Optional[str] = Head
 
 
 @app.delete("/v1/recipe-image")
-async def delete_owned_recipe_images(authorization: Optional[str] = Header(None)):
-    uid = verify_bearer(authorization, settings.firebase_project_id)
+async def delete_owned_recipe_images(uid: str = Depends(current_user)):
     ids = await db.delete_recipe_images_for_owner(uid)
     for image_id in ids:
         recipe_images.delete(image_id)
