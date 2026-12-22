@@ -1,5 +1,7 @@
+import asyncio
 import logging
-from typing import Optional
+from contextlib import asynccontextmanager
+from typing import AsyncIterator, Optional
 
 import asyncpg
 
@@ -49,9 +51,23 @@ CREATE INDEX IF NOT EXISTS idx_recipe_images_owner ON recipe_images (owner_uid);
 """
 
 
+# Out of reach, starting, stopping, or out of connections. Any other error of Postgres is ours.
+_OUTAGE = (
+    OSError,
+    asyncpg.PostgresConnectionError,
+    asyncpg.OperatorInterventionError,
+    asyncpg.InsufficientResourcesError,
+)
+
+
+class DatabaseUnavailable(Exception):
+    """The database did not answer, or not in time."""
+
+
 class Database:
-    def __init__(self, dsn: str):
+    def __init__(self, dsn: str, timeout: float):
         self._dsn = dsn
+        self._timeout = timeout
         self._pool: Optional[asyncpg.Pool] = None
 
     async def connect(self) -> None:
@@ -72,14 +88,30 @@ class Database:
         if self._pool:
             await self._pool.close()
 
+    @asynccontextmanager
+    async def _connection(self) -> AsyncIterator[asyncpg.Connection]:
+        """A connection for one short piece of work, which has the time limit as a whole."""
+        try:
+            async with asyncio.timeout(self._timeout):
+                conn = await self._pool.acquire()
+                try:
+                    yield conn
+                except asyncio.CancelledError:
+                    conn.terminate()  # to take it back, the pool would wait for a server that may never answer
+                    raise
+                finally:
+                    await self._pool.release(conn, timeout=self._timeout)
+        except _OUTAGE as e:
+            raise DatabaseUnavailable(str(e) or type(e).__name__) from e
+
     async def get_product(self, slug: str) -> Optional[dict]:
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             row = await conn.fetchrow("SELECT * FROM products WHERE slug = $1", slug)
             return dict(row) if row else None
 
     async def get_product_by_barcode(self, barcode: str) -> Optional[dict]:
         stripped = barcode.lstrip("0") or barcode
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             row = await conn.fetchrow(
                 """
                 SELECT * FROM products
@@ -92,7 +124,7 @@ class Database:
 
     async def get_products_by_barcode(self, barcode: str, sources: list[str]) -> list[dict]:
         """Every stored product of these sources with this GTIN-14 among its barcodes, the newest first."""
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             rows = await conn.fetch(
                 """
                 SELECT * FROM products
@@ -123,7 +155,7 @@ class Database:
         barcodes: Optional[list[str]] = None,
         package_g: Optional[float] = None,
     ) -> dict:
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             row = await conn.fetchrow(
                 """
                 INSERT INTO products (slug, name, brand, kcal, protein, fat, carbs, barcode, is_liquid, unit, source, default_serving_g, serving_name, emoji, image_url, barcodes, package_g, updated_at)
@@ -153,7 +185,7 @@ class Database:
             return dict(row)
 
     async def get_query_alias(self, query_norm: str) -> Optional[dict]:
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             row = await conn.fetchrow(
                 "SELECT slug, found, created_at FROM gemini_queries WHERE query_norm = $1",
                 query_norm,
@@ -161,7 +193,7 @@ class Database:
             return dict(row) if row else None
 
     async def set_query_alias(self, query_norm: str, slug: Optional[str], found: bool) -> None:
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             await conn.execute(
                 """
                 INSERT INTO gemini_queries (query_norm, slug, found, created_at)
@@ -175,13 +207,13 @@ class Database:
             )
 
     async def count(self) -> dict:
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             total = await conn.fetchval("SELECT count(*) FROM products")
             with_bc = await conn.fetchval("SELECT count(*) FROM products WHERE barcode IS NOT NULL")
             return {"products": total, "with_barcode": with_bc}
 
     async def create_share(self, token: str, owner_uid: str, v: int, payload_json: str, expires_at) -> None:
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             await conn.execute(
                 """
                 INSERT INTO recipe_shares (token, owner_uid, v, payload, expires_at)
@@ -191,7 +223,7 @@ class Database:
             )
 
     async def get_share(self, token: str) -> Optional[dict]:
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             row = await conn.fetchrow(
                 "SELECT token, owner_uid, v, payload, expires_at FROM recipe_shares WHERE token = $1",
                 token,
@@ -199,34 +231,34 @@ class Database:
             return dict(row) if row else None
 
     async def delete_shares_for_owner(self, owner_uid: str) -> int:
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             result = await conn.execute("DELETE FROM recipe_shares WHERE owner_uid = $1", owner_uid)
             return int(result.split()[-1]) if result else 0
 
     async def delete_expired_shares(self) -> int:
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             result = await conn.execute("DELETE FROM recipe_shares WHERE expires_at < now()")
             return int(result.split()[-1]) if result else 0
 
     async def create_recipe_image(self, image_id: str, owner_uid: str, size_bytes: int) -> None:
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             await conn.execute(
                 "INSERT INTO recipe_images (id, owner_uid, size_bytes) VALUES ($1, $2, $3)",
                 image_id, owner_uid, size_bytes,
             )
 
     async def recipe_image_exists(self, image_id: str) -> bool:
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             return await conn.fetchval("SELECT true FROM recipe_images WHERE id = $1", image_id) or False
 
     async def count_recipe_images_for_owner(self, owner_uid: str) -> int:
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             return await conn.fetchval(
                 "SELECT count(*) FROM recipe_images WHERE owner_uid = $1", owner_uid
             )
 
     async def delete_recipe_image(self, image_id: str, owner_uid: str) -> bool:
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             result = await conn.execute(
                 "DELETE FROM recipe_images WHERE id = $1 AND owner_uid = $2",
                 image_id, owner_uid,
@@ -234,7 +266,7 @@ class Database:
             return bool(result) and int(result.split()[-1]) > 0
 
     async def delete_recipe_images_for_owner(self, owner_uid: str) -> list[str]:
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             rows = await conn.fetch(
                 "DELETE FROM recipe_images WHERE owner_uid = $1 RETURNING id", owner_uid
             )

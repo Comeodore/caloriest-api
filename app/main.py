@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from app.auth import admin_token_matches, verify_bearer, verify_request_auth
 from app.config import get_settings
-from app.db import Database
+from app.db import Database, DatabaseUnavailable
 from app.emoji_backfill import EmojiBackfiller
 from app.firestore_client import FirestoreClient
 from app.gemini import GeminiClient
@@ -46,7 +46,7 @@ logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 settings = get_settings()
-db = Database(settings.database_url)
+db = Database(settings.database_url, settings.database_timeout_seconds)
 zakaz = ZakazClient(
     settings.source_timeout_seconds,
     search_store=settings.zakaz_search_store,
@@ -147,6 +147,12 @@ async def unauthorized(request: Request, refused: HTTPException) -> JSONResponse
     return JSONResponse({"error": "unauthorized", "detail": refused.detail}, status_code=401)
 
 
+@app.exception_handler(DatabaseUnavailable)
+async def unavailable(request: Request, outage: DatabaseUnavailable) -> JSONResponse:
+    logger.warning(f"⚠️ database unavailable: {outage}")
+    return JSONResponse({"error": "unavailable"}, status_code=503)
+
+
 def require_auth(
     authorization: Optional[str] = Header(None),
     x_admin_token: Optional[str] = Header(None),
@@ -181,7 +187,8 @@ async def healthz():
         await db.count()
         return {"ok": True}
     except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=503)
+        logger.warning(f"⚠️ not healthy: {str(e) or type(e).__name__}")
+        return JSONResponse({"ok": False, "error": "unavailable"}, status_code=503)
 
 
 @app.get("/v1/status")

@@ -19,7 +19,7 @@ def with_database(scenario):
         conn = await asyncpg.connect(DSN)
         await conn.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
         await conn.close()
-        db = Database(DSN)
+        db = Database(DSN, timeout=5)
         await db.connect()
         try:
             return await scenario(db)
@@ -31,7 +31,7 @@ def with_database(scenario):
 
 def test_the_schema_can_be_applied_twice():
     async def scenario(db):
-        again = Database(DSN)
+        again = Database(DSN, timeout=5)
         await again.connect()
         await again.close()
         return await db.count()

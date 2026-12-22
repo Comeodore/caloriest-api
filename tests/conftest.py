@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from app import main
+from app.db import DatabaseUnavailable
 
 ADMIN = {"X-Admin-Token": "test-admin"}
 
@@ -66,7 +67,7 @@ class FakeDatabase:
 
     def _check(self):
         if self.down:
-            raise OSError("database is down")
+            raise DatabaseUnavailable("database is down")
 
     async def count(self):
         self._check()

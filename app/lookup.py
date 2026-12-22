@@ -177,7 +177,7 @@ async def _attempt(source: str, request: Awaitable) -> Tuple[bool, Any]:
     try:
         return True, await request
     except (SourceUnavailable, TimeoutError) as e:
-        logger.warning(f"⚠️ {source} unavailable: {e or type(e).__name__}")
+        logger.warning(f"⚠️ {source} unavailable: {str(e) or type(e).__name__}")
     except Exception as e:
         logger.warning(f"⚠️ {source} error: {e}")
     return False, None

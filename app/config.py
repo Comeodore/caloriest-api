@@ -13,7 +13,7 @@ class Settings(BaseSettings):
     barcode_timeout_seconds: float = 20.0
     ai_timeout_seconds: float = 25.0
     gemini_timeout_seconds: float = 60.0  # one request to Gemini, longer than any lookup: a late answer is still saved
-    database_timeout_seconds: float = 2.0  # one query of a lookup
+    database_timeout_seconds: float = 2.0  # one answer of the database
 
     zakaz_search_store: str = "482010105"
     zakaz_barcode_stores: str = "482010105,48246401,48215611,48225531,48267601,48221130"
