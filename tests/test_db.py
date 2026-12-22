@@ -101,3 +101,16 @@ def test_the_pack_size_is_kept():
         return await db.upsert_product("zakaz:1", "Сік", None, 45, 0, 0, 11, source="zakaz")
 
     assert with_database(scenario)["package_g"] == 500
+
+
+def test_photos_of_a_user_are_listed_and_deleted():
+    async def scenario(db):
+        for image_id, owner in (("a1", "ann"), ("a2", "ann"), ("b1", "bob")):
+            await db.create_recipe_image(image_id, owner, 5)
+        mine = await db.recipe_images_of_owner("ann")
+        await db.create_recipe_image("a3", "ann", 5)
+        await db.delete_recipe_images(mine)
+        await db.delete_recipe_images([])
+        return sorted(mine), await db.recipe_images_of_owner("ann"), await db.recipe_images_of_owner("bob")
+
+    assert with_database(scenario) == (["a1", "a2"], ["a3"], ["b1"])

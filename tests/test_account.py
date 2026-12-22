@@ -1,12 +1,14 @@
 import asyncio
+import threading
 import time
 
 import pytest
 from fastapi import HTTPException
 from google.api_core.exceptions import InvalidArgument, ServiceUnavailable
 
-from app import auth
+from app import auth, main
 from app.firestore_client import FirestoreClient
+from conftest import ADMIN
 
 SUBCOLLECTIONS = ("diary", "foods", "dishes", "ingredients", "weights", "private")
 
@@ -192,3 +194,154 @@ def test_a_refused_token_is_not_logged(signed_in, monkeypatch, caplog):
 
     assert "ValueError" in caplog.text
     assert "half-a-token" not in caplog.text
+
+
+JPEG = b"\xff\xd8\xff\xe0" + b"0" * 64
+SHARE = {"v": 1, "d": [{"n": "Борщ"}]}
+INCOMPLETE = (503, {"error": "deletion_incomplete"})
+
+
+@pytest.fixture
+def folder(tmp_path, monkeypatch):
+    monkeypatch.setattr(main.recipe_images, "_dir", tmp_path)
+    return tmp_path
+
+
+@pytest.fixture
+def store(monkeypatch):
+    store = Store(*account("ann"), *account("bob"))
+    monkeypatch.setattr(main, "firestore_client", client_for(store))
+    return store
+
+
+@pytest.fixture
+def data_of(api, db, store, folder, signed_in):
+    """Two accounts with data everywhere; answers what is left of one."""
+    for uid in ("ann", "bob"):
+        for _ in range(2):
+            assert api.post("/v1/recipe-share", json=SHARE, headers=signed_in(uid)).status_code == 200
+            assert api.post("/v1/recipe-image", content=JPEG, headers=signed_in(uid)).status_code == 200
+    owners = {image_id: row["owner_uid"] for image_id, row in db.recipe_images.items()}
+
+    def left(uid):
+        return {
+            "documents": len([path for path in store.docs if path.split("/")[1] == uid]),
+            "photos": len([row for row in db.recipe_images.values() if row["owner_uid"] == uid]),
+            "files": len([path for path in folder.iterdir() if owners[path.stem] == uid]),
+            "shares": len([row for row in db.shares.values() if row["owner_uid"] == uid]),
+        }
+
+    return left
+
+
+NOTHING = {"documents": 0, "photos": 0, "files": 0, "shares": 0}
+EVERYTHING = {"documents": 14, "photos": 2, "files": 2, "shares": 2}
+
+
+@pytest.fixture
+def delete_account(api, signed_in):
+    def delete(uid="ann", seconds_ago=0):
+        answer = api.delete("/v1/account", headers=signed_in(uid, seconds_ago))
+        return answer.status_code, answer.json()
+
+    return delete
+
+
+def test_an_account_is_deleted_everywhere_and_no_other(data_of, delete_account):
+    assert data_of("ann") == data_of("bob") == EVERYTHING
+
+    assert delete_account("ann") == (200, {"deleted": True})
+    assert (data_of("ann"), data_of("bob")) == (NOTHING, EVERYTHING)
+    assert delete_account("ann") == (200, {"deleted": True})
+    assert (data_of("ann"), data_of("bob")) == (NOTHING, EVERYTHING)
+
+
+def test_only_a_user_who_signed_in_a_moment_ago_can_delete_the_account(api, data_of, delete_account, signed_in):
+    assert delete_account("ann", seconds_ago=590) == (200, {"deleted": True})
+
+    status, body = delete_account("bob", seconds_ago=610)
+    assert (status, body["error"]) == (401, "reauth_required")
+    for headers in ({}, ADMIN, signed_in("bad"), {**ADMIN, **signed_in("bad")}):
+        refused = api.delete("/v1/account", headers=headers)
+        assert (refused.status_code, refused.json()["error"]) == (401, "unauthorized")
+    assert data_of("bob") == EVERYTHING
+
+
+def test_firestore_goes_first(data_of, delete_account, store):
+    store.commits_left = 0
+
+    assert delete_account() == INCOMPLETE
+    assert data_of("ann") == EVERYTHING
+
+    store.commits_left = None
+    assert delete_account() == (200, {"deleted": True})
+    assert (data_of("ann"), data_of("bob")) == (NOTHING, EVERYTHING)
+
+
+def test_without_firestore_nothing_is_deleted(data_of, delete_account, monkeypatch):
+    monkeypatch.setattr(main, "firestore_client", FirestoreClient())
+    assert delete_account() == INCOMPLETE
+    assert data_of("ann") == EVERYTHING
+
+
+def fail(*args):
+    raise OSError("users/ann is stuck")
+
+
+async def fail_later(*args):
+    fail()
+
+
+@pytest.mark.parametrize("owner, method, failure, left", [
+    ("db", "recipe_images_of_owner", fail_later, {"photos": 2, "files": 2, "shares": 2}),
+    ("recipe_images", "delete", fail, {"photos": 2, "files": 2, "shares": 2}),
+    ("db", "delete_recipe_images", fail_later, {"photos": 2, "files": 0, "shares": 2}),
+    ("db", "delete_shares_for_owner", fail_later, {"photos": 0, "files": 0, "shares": 2}),
+])
+def test_a_repeat_finishes_what_a_failure_left(data_of, delete_account, caplog, owner, method, failure, left):
+    with pytest.MonkeyPatch.context() as broken:
+        broken.setattr(getattr(main, owner), method, failure)
+        assert delete_account() == INCOMPLETE
+    assert data_of("ann") == {"documents": 0, **left}
+    assert "ann" not in "".join(record.getMessage() for record in caplog.records if record.name.startswith("app."))
+
+    assert delete_account() == (200, {"deleted": True})
+    assert (data_of("ann"), data_of("bob")) == (NOTHING, EVERYTHING)
+
+
+def test_a_file_that_stays_can_be_deleted_later(data_of, delete_account, monkeypatch):
+    """Its row is the only trace of whose it is."""
+    delete, works = main.recipe_images.delete, [True, False]
+
+    def second_fails(image_id):
+        if works and not works.pop(0):
+            fail()
+        delete(image_id)
+
+    monkeypatch.setattr(main.recipe_images, "delete", second_fails)
+    assert delete_account() == INCOMPLETE
+    assert (data_of("ann")["photos"], data_of("ann")["files"]) == (2, 1)
+
+    assert delete_account() == (200, {"deleted": True})
+    assert data_of("ann") == NOTHING
+
+
+def test_an_account_that_takes_too_long(data_of, delete_account, store, limits, monkeypatch):
+    done, delete = threading.Event(), main.firestore_client.delete_user
+    monkeypatch.setattr(main.firestore_client, "delete_user", lambda uid: done.wait(5) and delete(uid))
+    threading.Timer(0.5, done.set).start()
+    limits(account=0.1)
+
+    assert delete_account() == INCOMPLETE
+    assert data_of("ann")["photos"] == 2
+    assert delete_account() == (200, {"deleted": True})
+    assert data_of("ann") == NOTHING
+
+
+def test_the_log_counts_what_was_deleted(data_of, delete_account, caplog):
+    caplog.set_level("INFO")
+    delete_account("ann")
+
+    lines = [record.getMessage() for record in caplog.records if record.name.startswith("app.")]
+    assert "account deleted documents=13 photos=2 shares=2" in lines[-1]
+    assert not any("ann" in line for line in lines)

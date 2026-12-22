@@ -265,9 +265,10 @@ class Database:
             )
             return bool(result) and int(result.split()[-1]) > 0
 
-    async def delete_recipe_images_for_owner(self, owner_uid: str) -> list[str]:
+    async def recipe_images_of_owner(self, owner_uid: str) -> list[str]:
         async with self._connection() as conn:
-            rows = await conn.fetch(
-                "DELETE FROM recipe_images WHERE owner_uid = $1 RETURNING id", owner_uid
-            )
-            return [r["id"] for r in rows]
+            return [row["id"] for row in await conn.fetch("SELECT id FROM recipe_images WHERE owner_uid = $1", owner_uid)]
+
+    async def delete_recipe_images(self, image_ids: list[str]) -> None:
+        async with self._connection() as conn:
+            await conn.execute("DELETE FROM recipe_images WHERE id = ANY($1::text[])", image_ids)

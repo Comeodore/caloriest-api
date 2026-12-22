@@ -3,6 +3,7 @@ import json
 import logging
 import re
 import secrets
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,7 +14,7 @@ from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Qu
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
-from app.auth import admin_token_matches, verify_bearer, verify_request_auth
+from app.auth import admin_token_matches, verify_bearer, verify_bearer_session, verify_request_auth
 from app.config import get_settings
 from app.db import Database, DatabaseUnavailable
 from app.emoji_backfill import EmojiBackfiller
@@ -30,6 +31,8 @@ from app.zakaz import ZakazClient
 
 SHARE_TTL_DAYS = 30
 NEW_CONTRACT = re.compile(r"[2-9]|[1-9][0-9]{1,3}")
+RECENT_SIGN_IN_SECONDS = 10 * 60
+REAUTH_REQUIRED = "reauth_required"
 RECIPE_IMAGE_ID = re.compile(r"[A-Za-z0-9_-]{16,64}")
 APPLE_APP_SITE_ASSOCIATION = {
     "applinks": {
@@ -145,7 +148,8 @@ app = FastAPI(
 
 @app.exception_handler(401)
 async def unauthorized(request: Request, refused: HTTPException) -> JSONResponse:
-    return JSONResponse({"error": "unauthorized", "detail": refused.detail}, status_code=401)
+    error = refused.detail if refused.detail == REAUTH_REQUIRED else "unauthorized"
+    return JSONResponse({"error": error, "detail": refused.detail}, status_code=401)
 
 
 @app.exception_handler(DatabaseUnavailable)
@@ -164,6 +168,13 @@ def require_auth(
 def current_user(authorization: Optional[str] = Header(None)) -> str:
     """The uid of the caller. Not async, so FastAPI runs it in a thread: the check can download Google's keys."""
     return verify_bearer(authorization, settings.firebase_project_id)
+
+
+def user_signed_in_recently(authorization: Optional[str] = Header(None)) -> str:
+    uid, signed_in_at = verify_bearer_session(authorization, settings.firebase_project_id)
+    if time.time() - signed_in_at > RECENT_SIGN_IN_SECONDS:
+        raise HTTPException(status_code=401, detail=REAUTH_REQUIRED)
+    return uid
 
 
 def require_admin(x_admin_token: Optional[str] = Header(None)) -> None:
@@ -356,6 +367,15 @@ async def _add_recipe_image(uid: str, data: bytes, how: str):
     return {"id": image_id, "url": f"{settings.public_base_url}/v1/recipe-image/{image_id}"}
 
 
+async def _delete_recipe_images_of(uid: str) -> int:
+    """The files go first: a row is the only trace of whose file it is, so a repeat can find what a failure left."""
+    ids = await db.recipe_images_of_owner(uid)
+    for image_id in ids:
+        recipe_images.delete(image_id)
+    await db.delete_recipe_images(ids)
+    return len(ids)
+
+
 async def _recipe_image_path(image_id: str) -> Optional[Path]:
     if not RECIPE_IMAGE_ID.fullmatch(image_id) or not await db.recipe_image_exists(image_id):
         return None
@@ -407,11 +427,24 @@ async def delete_recipe_image(image_id: str, uid: str = Depends(current_user)):
 
 @app.delete("/v1/recipe-image")
 async def delete_owned_recipe_images(uid: str = Depends(current_user)):
-    ids = await db.delete_recipe_images_for_owner(uid)
-    for image_id in ids:
-        recipe_images.delete(image_id)
-    logger.info(f"🗑️ recipe-images purged count={len(ids)}")
-    return {"deleted": len(ids)}
+    deleted = await _delete_recipe_images_of(uid)
+    logger.info(f"🗑️ recipe-images purged count={deleted}")
+    return {"deleted": deleted}
+
+
+@app.delete("/v1/account")
+async def delete_account(uid: str = Depends(user_signed_in_recently)):
+    """Deletes everything of the user but the sign-in itself, which the app deletes last. Safe to repeat."""
+    try:
+        async with asyncio.timeout(settings.account_timeout_seconds):
+            documents = await asyncio.to_thread(firestore_client.delete_user, uid)
+            photos = await _delete_recipe_images_of(uid)
+            shares = await db.delete_shares_for_owner(uid)
+    except Exception as e:
+        logger.warning(f"⚠️ account deletion incomplete: {type(e).__name__}")  # its text can name the user
+        return JSONResponse({"error": "deletion_incomplete"}, status_code=503)
+    logger.info(f"🗑️ account deleted documents={documents} photos={photos} shares={shares}")
+    return {"deleted": True}
 
 
 @app.get("/.well-known/apple-app-site-association")

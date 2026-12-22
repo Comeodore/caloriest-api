@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import time
 from datetime import datetime, timezone
 
 os.environ["DATABASE_URL"] = "postgresql://unused.invalid/none"
@@ -148,12 +149,14 @@ class FakeDatabase:
         del self.recipe_images[image_id]
         return True
 
-    async def delete_recipe_images_for_owner(self, owner_uid):
+    async def recipe_images_of_owner(self, owner_uid):
         self._check()
-        mine = [i for i, row in self.recipe_images.items() if row["owner_uid"] == owner_uid]
-        for image_id in mine:
-            del self.recipe_images[image_id]
-        return mine
+        return [i for i, row in self.recipe_images.items() if row["owner_uid"] == owner_uid]
+
+    async def delete_recipe_images(self, image_ids):
+        self._check()
+        for image_id in image_ids:
+            self.recipe_images.pop(image_id, None)
 
 
 class FakeGemini:
@@ -265,17 +268,18 @@ def limits(monkeypatch):
 
 @pytest.fixture
 def signed_in(monkeypatch):
-    """Accepts `Bearer <uid>` as that user, without Firebase."""
+    """Accepts `Bearer <uid>` as that user, without Firebase: `signed_in("ann", seconds_ago=60)`."""
     from firebase_admin import auth as fb_auth
 
     def verify(token, *args, **kwargs):
         if token == "bad":
             raise ValueError("invalid token")
-        return {"uid": token, "auth_time": datetime.now(timezone.utc).timestamp()}
+        uid, _, seconds_ago = token.partition(";")
+        return {"uid": uid, "auth_time": int(time.time() - float(seconds_ago or 0))}
 
     monkeypatch.setattr("app.auth._ensure_app", lambda project_id: None)
     monkeypatch.setattr(fb_auth, "verify_id_token", verify)
-    return lambda uid: {"Authorization": f"Bearer {uid}"}
+    return lambda uid, seconds_ago=0: {"Authorization": f"Bearer {uid};{seconds_ago}" if seconds_ago else f"Bearer {uid}"}
 
 
 def zakaz_product(ean, title, kcal=None, protein=None, fat=None, carbs=None, brand=None, **extra):

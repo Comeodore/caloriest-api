@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     product_timeout_seconds: float = 8.0
     barcode_timeout_seconds: float = 20.0
     ai_timeout_seconds: float = 25.0
+    account_timeout_seconds: float = 25.0  # deleting an account; a repeat finishes what is left
     gemini_timeout_seconds: float = 60.0  # one request to Gemini, longer than any lookup: a late answer is still saved
     database_timeout_seconds: float = 2.0  # one answer of the database
 

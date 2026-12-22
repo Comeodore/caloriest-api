@@ -7,7 +7,7 @@ import pytest
 SLOW = 0.6
 OF_A_USER = [("POST", "/v1/recipe-share"), ("DELETE", "/v1/recipe-share"), ("POST", "/v1/recipe-image"),
              ("DELETE", "/v1/recipe-image"), ("DELETE", "/v1/recipe-image/" + "a" * 22),
-             ("POST", "/v1/recipe-image/" + "a" * 22 + "/copy")]
+             ("POST", "/v1/recipe-image/" + "a" * 22 + "/copy"), ("DELETE", "/v1/account")]
 
 
 @pytest.mark.parametrize("method, path", [*OF_A_USER, ("GET", "/v1/product?slug=none:1")])
