@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     silpo_enrich_top_k: int = 12
     silpo_max_concurrent_detail: int = 5
 
+    varus_search_limit: int = 30
+
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_neg_cache_days: int = 1

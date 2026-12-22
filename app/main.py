@@ -24,6 +24,7 @@ from app.images import JPEG_MAGIC, MEDIA_TYPES, ImageStore, RecipeImageStore
 from app.lookup import Lookup, for_contract
 from app.off import OpenFoodFactsClient
 from app.silpo import SilpoClient
+from app.varus import VarusClient
 from app.zakaz import ZakazClient
 
 SHARE_TTL_DAYS = 30
@@ -62,11 +63,12 @@ silpo = SilpoClient(
     branch_id=settings.silpo_branch_id,
     max_concurrent_detail=settings.silpo_max_concurrent_detail,
 )
+varus = VarusClient(settings.source_timeout_seconds)
 off = OpenFoodFactsClient(settings.source_timeout_seconds)
 images = ImageStore(settings.image_cache_dir, settings.http_timeout_seconds)
 recipe_images = RecipeImageStore(settings.recipe_image_dir)
 gemini = GeminiClient(settings.gemini_api_key, settings.gemini_model, settings.gemini_timeout_seconds)
-lookup = Lookup(settings, db, zakaz, silpo, off, gemini)
+lookup = Lookup(settings, db, zakaz, silpo, varus, off, gemini)
 firestore_client = FirestoreClient(settings.firebase_project_id)
 emoji_gemini = (
     GeminiClient(settings.gemini_api_key, settings.backfill_gemini_model, settings.gemini_timeout_seconds)
@@ -129,6 +131,7 @@ async def lifespan(app: FastAPI):
         pass
     await zakaz.close()
     await silpo.close()
+    await varus.close()
     await off.close()
     await images.close()
     await db.close()
@@ -194,17 +197,17 @@ def _reply(answer: Tuple[int, dict], contract: int) -> JSONResponse:
 async def search(
     background: BackgroundTasks, q: str = Query(..., min_length=1), page: int = 0, contract: int = Depends(contract)
 ):
-    return _reply(await lookup.search(q, page, after_reply=background.add_task), contract)
+    return _reply(await lookup.search(q, page, contract, after_reply=background.add_task), contract)
 
 
 @app.get("/v1/product", dependencies=[Depends(require_auth)])
 async def product(slug: str, contract: int = Depends(contract)):
-    return _reply(await lookup.product(slug), contract)
+    return _reply(await lookup.product(slug, contract), contract)
 
 
 @app.get("/v1/barcode/{ean}", dependencies=[Depends(require_auth)])
 async def barcode(ean: str, contract: int = Depends(contract)):
-    return _reply(await lookup.barcode(ean), contract)
+    return _reply(await lookup.barcode(ean, contract), contract)
 
 
 @app.get("/v1/ai", dependencies=[Depends(require_auth)])

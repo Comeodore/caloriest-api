@@ -214,7 +214,8 @@ class Api:
 @pytest.fixture
 def upstreams(monkeypatch):
     fake = Upstreams()
-    for source in (main.zakaz, main.silpo, main.off, main.images):
+    fake.on("varus.ua", varus_answer())  # only the new contract asks it, so most tests do not mention it
+    for source in (main.zakaz, main.silpo, main.varus, main.off, main.images):
         real = source._client
         monkeypatch.setattr(
             source,
@@ -255,7 +256,7 @@ def limits(monkeypatch):
         for name, value in seconds.items():
             monkeypatch.setattr(main.settings, f"{name}_timeout_seconds", value)
             if name == "source":
-                for client in (main.zakaz, main.silpo, main.off):
+                for client in (main.zakaz, main.silpo, main.varus, main.off):
                     monkeypatch.setattr(client, "_timeout", value)
 
     return shorten
@@ -311,6 +312,36 @@ def silpo_product(pid, title, kcal=None, protein=None, fat=None, carbs=None, bra
         "icon": f"{pid}.png",
         "displayRatio": "100г",
         "attributeGroups": [{"key": "nutrient", "attributes": attributes}],
+        **extra,
+    }
+
+
+def varus_product(sku, name, kcal=None, protein=None, fat=None, carbs=None, barcode="", brand=None, **extra):
+    """One product as varus.ua describes it."""
+    text = lambda v, unit: None if v is None else f"{v} {unit}/100г"  # noqa: E731
+    source = {
+        "sku": sku,
+        "name": name,
+        "barCode": barcode,
+        "brand_data": {"name": brand},
+        "energyKcal": text(kcal, "ккал"),
+        "protein": text(protein, "г"),
+        "fat": text(fat, "г"),
+        "carb": text(carbs, "г"),
+        "weight": 0,
+        "volume": "0",
+        "fv_image_timestamp": 1797806314,
+        **extra,
+    }
+    return {key: value for key, value in source.items() if value is not None}
+
+
+def varus_answer(*products, **extra):
+    """An answer of the search of varus.ua."""
+    return {
+        "timed_out": False,
+        "_shards": {"total": 3, "successful": 3, "skipped": 0, "failed": 0},
+        "hits": {"total": {"value": len(products)}, "hits": [{"_source": product} for product in products]},
         **extra,
     }
 

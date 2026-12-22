@@ -6,6 +6,7 @@ import pytest
 
 from app.sources import Found, SourceUnavailable
 from app.varus import VarusClient
+from conftest import varus_answer
 
 
 def recorded(sku, code, name, brand, kcal, protein, fat, carb, weight, volume, photo):
@@ -35,15 +36,6 @@ NUTS = recorded("2569322", "4820153750302", "Фундук смажений 200 �
                 "632 ккал/100г", "18 г/100г", "56.7 г/100г", "13.1 г/100г", 200, "0", 1762349595)
 
 
-def answer(*products, **extra):
-    return {
-        "timed_out": False,
-        "_shards": {"total": 3, "successful": 3, "skipped": 0, "failed": 0},
-        "hits": {"total": {"value": len(products)}, "hits": [{"_source": p} for p in products]},
-        **extra,
-    }
-
-
 @pytest.fixture
 def ask(upstreams):
     """`ask(method, argument, answer)`: calls a client while the shop gives this answer."""
@@ -62,7 +54,7 @@ def numbers(ask):
     """The numbers of a product with this label: kcal, protein, fat, carbs. None when it has no usable ones."""
 
     def read(name="Товар", **label):
-        found = ask("search", "x", answer({**CREAMO, "name": name, **label}))
+        found = ask("search", "x", varus_answer({**CREAMO, "name": name, **label}))
         return tuple(found[0]["per100g"].values()) if found else None
 
     return read
@@ -73,7 +65,7 @@ def sent(upstreams) -> dict:
 
 
 def test_find_returns_the_product(ask):
-    assert ask("find", "4823105816972", answer(CREAMO)) == Found(asked=1, product={
+    assert ask("find", "4823105816972", varus_answer(CREAMO)) == Found(asked=1, product={
         "provenance": "varus",
         "id": "2650473",
         "ean": "04823105816972",
@@ -98,7 +90,7 @@ def test_find_returns_the_product(ask):
     ("80935100", ["80935100", "000080935100", "0000080935100"]),
 ])
 def test_a_barcode_is_asked_as_the_shop_writes_it(ask, upstreams, scanned, spellings):
-    assert ask("find", scanned, answer()) == Found(asked=1)
+    assert ask("find", scanned, varus_answer()) == Found(asked=1)
     assert sent(upstreams) == {"terms": {"barCode": spellings}}
 
 
@@ -106,7 +98,7 @@ def test_a_barcode_is_asked_as_the_shop_writes_it(ask, upstreams, scanned, spell
     "2860414002223", "2200037001234", "novus02860414000000", "14820000000021", "20001234", "код", "",
 ])
 def test_codes_that_are_not_of_this_shop_are_not_asked(ask, upstreams, code):
-    assert ask("find", code, answer(CREAMO)) == Found()
+    assert ask("find", code, varus_answer(CREAMO)) == Found()
     assert upstreams.requests == []
 
 
@@ -120,43 +112,45 @@ def test_codes_that_are_not_of_this_shop_are_not_asked(ask, upstreams, code):
     ({**CREAMO, "barCode": None}, None),
 ])
 def test_the_barcode_of_a_product(ask, product, code):
-    mapped = ask("product", product["sku"], answer(product))
+    mapped = ask("product", product["sku"], varus_answer(product))
 
     assert (mapped["ean"], mapped["barcodes"]) == (code, [code] if code else [])
 
 
 def test_find_never_returns_another_product(ask):
-    assert ask("find", "4823105816972", answer(NUTS, WEIGHED_SAUSAGE)) == Found(asked=1)
+    assert ask("find", "4823105816972", varus_answer(NUTS, WEIGHED_SAUSAGE)) == Found(asked=1)
 
 
 def test_find_knows_the_name_of_a_product_without_numbers(ask):
-    found = ask("find", "854559000062", answer(WINE))
+    found = ask("find", "854559000062", varus_answer(WINE))
 
     assert (found.product, found.known["name"], found.known["hasNutrition"]) == (None, WINE["name"], False)
 
 
 def test_a_complete_record_goes_before_an_incomplete_one(ask):
-    found = ask("find", "4823105816972", answer({**CREAMO, "sku": "1", "energyKcal": None}, CREAMO))
+    found = ask("find", "4823105816972", varus_answer({**CREAMO, "sku": "1", "energyKcal": None}, CREAMO))
 
     assert (found.product["id"], found.known) == ("2650473", None)
 
 
 def test_a_product_is_asked_by_its_number(ask, upstreams):
-    product = ask("product", "2614157", answer({**CREAMO, "sku": "26141570"}, WEIGHED_SAUSAGE))
+    product = ask("product", "2614157", varus_answer({**CREAMO, "sku": "26141570"}, WEIGHED_SAUSAGE))
 
     assert (product["id"], product["ean"], product["hasNutrition"]) == ("2614157", None, True)
     assert sent(upstreams) == {"term": {"sku": "2614157"}}
-    assert ask("product", "2614157", answer(CREAMO)) is None
+    assert ask("product", "2614157", varus_answer(CREAMO)) is None
 
 
 @pytest.mark.parametrize("sku", ["", "26-14", "2614157 ", "2614157/..", "номер", '1"}'])
 def test_a_number_is_letters_and_digits_only(ask, upstreams, sku):
-    assert ask("product", sku, answer(CREAMO)) is None
+    assert ask("product", sku, varus_answer(CREAMO)) is None
     assert upstreams.requests == []
 
 
 def test_search_returns_only_complete_products(ask, upstreams):
-    found = ask("search", "горіх", answer(CREAMO, WINE, NUTS, {**CREAMO, "sku": "1/2"}, {**CREAMO, "name": " "}), limit=40)
+    odd = [{**CREAMO, "sku": "1/2"}, {**CREAMO, "name": " "}]
+
+    found = ask("search", "горіх", varus_answer(CREAMO, WINE, NUTS, *odd), limit=40)
 
     assert [p["id"] for p in found] == ["2650473", "2569322"]
     assert httpx.URL(upstreams.requests[0]).params["size"] == "40"
@@ -198,14 +192,14 @@ def test_the_macros_tell_kilocalories_from_kilojoules(numbers, name, text, macro
 def test_kilojoules_are_not_read_without_all_the_macros(ask):
     drink = {**CREAMO, "energyKcal": "347 кДж/100мл", "protein": "0 г/100мл", "fat": None, "carb": "8.3 г/100мл"}
 
-    assert ask("product", CREAMO["sku"], answer(drink))["per100g"]["kcal"] is None
+    assert ask("product", CREAMO["sku"], varus_answer(drink))["per100g"]["kcal"] is None
 
 
 @pytest.mark.parametrize("text", [
     "80-90 ккал/100г", "603/437/455 ккал/100г", "180 ккал/порция", "10.74 ккал/4.5г", "252 г/100гр", "-", None,
 ])
 def test_energy_that_is_not_per_100_is_missing(ask, text):
-    assert ask("product", CREAMO["sku"], answer({**CREAMO, "energyKcal": text}))["per100g"]["kcal"] is None
+    assert ask("product", CREAMO["sku"], varus_answer({**CREAMO, "energyKcal": text}))["per100g"]["kcal"] is None
 
 
 @pytest.mark.parametrize("text, grams", [
@@ -232,11 +226,11 @@ def test_macro_text(ask, text, grams):
     # Without energy nothing is derived and nothing is rejected: this is the text alone.
     product = {**CREAMO, "energyKcal": None, "protein": text}
 
-    assert ask("product", CREAMO["sku"], answer(product))["per100g"]["protein"] == grams
+    assert ask("product", CREAMO["sku"], varus_answer(product))["per100g"]["protein"] == grams
 
 
 def test_a_trace_that_the_energy_leaves_no_room_for_is_zero(ask):
-    product = ask("search", "ковбаса", answer(SMOKED_SAUSAGE))[0]
+    product = ask("search", "ковбаса", varus_answer(SMOKED_SAUSAGE))[0]
 
     assert product["per100g"] == {"kcal": 416.0, "protein": 25.7, "fat": 34.6, "carbs": 0.0}
     assert product["macrosDerived"] == ["carbs"]
@@ -268,7 +262,7 @@ def test_numbers_that_do_not_add_up_are_left_out(numbers):
 ])
 def test_zero_for_everything_counts_only_where_it_can_be_true(ask, name, plausible):
     zeros = {"energyKcal": "0 ккал/100г", "protein": "0 г/100г", "fat": "0 г/100г", "carb": "0 г/100г"}
-    product = ask("product", CREAMO["sku"], answer({**CREAMO, "name": name, **zeros}))
+    product = ask("product", CREAMO["sku"], varus_answer({**CREAMO, "name": name, **zeros}))
 
     assert (product["name"], product["hasNutrition"]) == (name, plausible)
     assert set(product["per100g"].values()) == ({0} if plausible else {None})
@@ -282,17 +276,17 @@ def test_zero_for_everything_counts_only_where_it_can_be_true(ask, name, plausib
     (WEIGHED_SAUSAGE, None, None),
 ])
 def test_liquid_and_pack_size(ask, product, liquid, pack):
-    mapped = ask("search", "x", answer(product))[0]
+    mapped = ask("search", "x", varus_answer(product))[0]
 
     assert (mapped["isLiquid"], mapped["packSize"]) == (liquid, pack)
 
 
 def test_no_brand_is_not_a_brand(ask):
-    assert ask("search", "фундук", answer(NUTS))[0]["brand"] is None
+    assert ask("search", "фундук", varus_answer(NUTS))[0]["brand"] is None
 
 
 def test_a_product_without_a_photo_has_no_address(ask):
-    product = ask("search", "x", answer({**CREAMO, "fv_image_timestamp": None}))[0]
+    product = ask("search", "x", varus_answer({**CREAMO, "fv_image_timestamp": None}))[0]
 
     assert (product["imageURL"], product["imageLargeURL"]) == (None, None)
 
@@ -310,8 +304,8 @@ def test_a_product_without_a_photo_has_no_address(ask):
     {"hits": {}},
     {"hits": {"hits": [{"_id": "1"}]}},
     {"hits": {"hits": [{"_source": "text"}]}},
-    answer(timed_out=True),
-    answer(_shards={"total": 3, "successful": 2, "failed": 1}),
+    varus_answer(timed_out=True),
+    varus_answer(_shards={"total": 3, "successful": 2, "failed": 1}),
 ])
 @pytest.mark.parametrize("method, argument", [("search", "молоко"), ("find", "4823105816972"), ("product", "2650473")])
 def test_a_source_that_is_down_is_not_an_empty_answer(ask, failure, method, argument):
@@ -321,4 +315,4 @@ def test_a_source_that_is_down_is_not_an_empty_answer(ask, failure, method, argu
 
 def test_a_slow_answer_is_not_waited_for(ask):
     with pytest.raises(SourceUnavailable):
-        ask("search", "x", answer(CREAMO), delay=2, timeout=0.05)
+        ask("search", "x", varus_answer(CREAMO), delay=2, timeout=0.05)
