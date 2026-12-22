@@ -1,26 +1,32 @@
 import re
 import unicodedata
 
-_PKG = re.compile(r"\d+[.,]?\d*\s*(мл|ml|л|l|г|g|гр|кг|kg|шт|мг|mg)\b", re.IGNORECASE)
 _PACK = re.compile(
     r"(?:\d+\s*[xх×*]\s*)?\d+(?:[.,]\d+)?\s*(мл|ml|л|l|гр|г|g|кг|kg|шт|мг|mg)\b\.?(?:\s*[xх×*]\s*\d+)?",
     re.IGNORECASE,
 )
 _KEEP = re.compile(r"[^\w.\s]", re.UNICODE)
+_DECIMAL = re.compile(r"\d+\.\d+")
 
 
 def _fold(s: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c)).casefold()
 
 
+def _key_token(token: str) -> str:
+    token = token.strip(".")
+    return token.rstrip("0").rstrip(".") if _DECIMAL.fullmatch(token) else token
+
+
 def dedup_key(name, brand) -> str:
     core = strip_brand_from_name(name, brand) or (name or "")
     s = _fold(f"{brand or ''} {core}")
-    s = _PKG.sub(" ", s)
+    s = _PACK.sub(" ", s)
     s = s.replace(",", ".")
     s = _KEEP.sub(" ", s)
-    tokens = [t.strip(".") for t in s.split()]
-    tokens = [t for t in tokens if len(t) >= 2]
+    tokens = [_key_token(t) for t in s.split()]
+    # A lone letter is noise, a lone digit is the fat content: 5% and 9% are different products.
+    tokens = [t for t in tokens if len(t) >= 2 or t.isdigit()]
     return " ".join(sorted(set(tokens)))
 
 
