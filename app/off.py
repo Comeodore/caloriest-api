@@ -44,8 +44,9 @@ class OpenFoodFactsClient:
             if kj is None:
                 kj = _num(nutriments.get("energy_100g"))
             kcal = round(kj / KJ_PER_KCAL, 1) if kj is not None else None
-        if kcal is None:
-            logger.info(f"🌍 OFF barcode {ean} has no per-100g energy -> miss")
+        name = (product.get("product_name") or "").strip() or None
+        if kcal is None and not name:
+            logger.info(f"🌍 OFF barcode {ean} has neither energy nor a name -> miss")
             return None
 
         per100 = {
@@ -64,12 +65,12 @@ class OpenFoodFactsClient:
         return {
             "provenance": "off",
             "ean": ean,
-            "name": (product.get("product_name") or "").strip() or None,
+            "name": name,
             "brand": brand,
             "per100g": per100,
             "alcohol": alcohol,
             "isLiquid": is_liquid,
-            "hasEnergy": True,
+            "hasEnergy": kcal is not None,
             "hasNutrition": all(per100[k] is not None for k in ("kcal", "protein", "fat", "carbs")),
             "macrosDerived": derived,
             "imageURL": (product.get("image_front_url") or "").strip() or None,

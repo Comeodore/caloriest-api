@@ -86,6 +86,7 @@ def _map_product(item: dict, store_id: str) -> Optional[dict]:
         "ean": ean,
         "slug": ean,
         "name": name,
+        "isKnown": bool(name) and gtin14(name) != gtin14(ean),
         "brand": (brand or "").strip() or None,
         "per100g": per100,
         "isLiquid": _is_liquid(item),
@@ -133,10 +134,13 @@ class ZakazClient:
     async def _product_in_store(self, store_id: str, ean: str) -> Optional[dict]:
         data = await get_json(self._client, f"/stores/{store_id}/products/{ean}/", self._timeout)
         product = (data or {}).get("product")
-        return _map_product(product, store_id) if product else None
+        return _map_product({**product, "ean": product.get("ean") or ean}, store_id) if product else None
 
     async def find(self, ean: str, require_macros: bool = True) -> Found:
-        """Asks every store at once. The first one in their order that has the product complete gives the answer."""
+        """Asks every store at once. The first one in their order that has the product complete gives the answer.
+
+        zakaz answers for any code, with the code as the title. Another title means that the product is real.
+        """
         code = gtin14(ean)
         gate = "hasNutrition" if require_macros else "hasEnergy"
         stores = [NOVUS_STORE] if code.startswith("novus") else self._barcode_stores
@@ -154,6 +158,8 @@ class ZakazClient:
                     logger.info(f"🔎 zakaz barcode {code} found in store {store_id}")
                     found.product = mapped
                     return found
+                if mapped and mapped["isKnown"] and not found.known:
+                    found.known = mapped
         finally:
             await drop(tasks)
         logger.info(f"🔎 zakaz barcode {code} not found ({found.asked - found.failed}/{found.asked} stores answered)")

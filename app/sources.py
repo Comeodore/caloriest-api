@@ -60,9 +60,10 @@ def weighed_code(code: str) -> Optional[str]:
 
 @dataclass
 class Found:
-    """What a source with several stores knows about one product."""
+    """What a source with several stores knows about one product: all of it, or at least its name."""
 
     product: Optional[dict] = None
+    known: Optional[dict] = None
     asked: int = 0
     failed: int = 0
 

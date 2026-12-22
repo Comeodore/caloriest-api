@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import re
 import time
@@ -56,7 +57,9 @@ class ImageStore:
         await self._client.aclose()
 
     def _key(self, slug: str) -> str:
-        return _SAFE.sub("_", slug)
+        key = _SAFE.sub("_", slug)
+        # Every Cyrillic letter becomes the same character, so such slugs need more to stay apart.
+        return key if slug.isascii() else f"{key[:64]}-{hashlib.sha256(slug.encode()).hexdigest()[:16]}"
 
     def cached_path(self, slug: str) -> Optional[Path]:
         key = self._key(slug)
