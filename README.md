@@ -20,6 +20,10 @@ order. A shop that knows the product but not its nutrition passes the name on, a
 `app/lookup.py` holds the whole order, `app/merge.py` joins search results: the same barcode or the same
 brand and name is one product.
 
+Gemini only copies: the numbers as printed, what they refer to, and the words of the page that show both. The service
+converts them to 100 g and answers "not found" when a number, the weight of the portion or the scanned digits are not in
+those words, or when the kcal and the kJ of one label disagree.
+
 Two rules shape the answers:
 
 - **Wrong numbers are worse than none.** Energy has to fit the macronutrients (`app/nutrition.py`), with room
@@ -91,4 +95,5 @@ they only ever add. `.env` and `firebase-adc.json` stay on the server and are ne
 ## Settings (`.env`)
 
 Required: `DATABASE_URL`, `GEMINI_API_KEY`, `ADMIN_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS`. Everything else
-has a default in `app/config.py`.
+has a default in `app/config.py`. `GEMINI_MODEL` has to be Gemini 3 or newer: older ones cannot
+search and answer in a fixed form at once. It also has to support `GEMINI_THINKING_LEVEL`.

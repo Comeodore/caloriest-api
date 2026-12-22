@@ -65,7 +65,9 @@ varus = VarusClient(settings.source_timeout_seconds)
 off = OpenFoodFactsClient(settings.source_timeout_seconds)
 images = ImageStore(settings.image_cache_dir, settings.http_timeout_seconds)
 recipe_images = RecipeImageStore(settings.recipe_image_dir)
-gemini = GeminiClient(settings.gemini_api_key, settings.gemini_model, settings.gemini_timeout_seconds)
+gemini = GeminiClient(
+    settings.gemini_api_key, settings.gemini_model, settings.gemini_timeout_seconds, settings.gemini_thinking_level
+)
 lookup = Lookup(settings, db, zakaz, silpo, varus, off, gemini)
 firestore_client = FirestoreClient(settings.firebase_project_id)
 emoji_gemini = (

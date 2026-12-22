@@ -29,6 +29,7 @@ class Settings(BaseSettings):
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_thinking_level: str = "medium"  # minimal, low, medium or high; not every model has all of them
     gemini_neg_cache_days: int = 1
 
     public_base_url: str = "https://caloriest-api.comeodore.services"
