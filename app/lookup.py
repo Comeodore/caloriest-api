@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional, Tuple
 from urllib.parse import quote
 
-from app.gemini import make_slug
+from app.gemini import make_slug, retry_seconds
 from app.merge import merge_results, slug_for
 from app.nutrition import alcohol_limit, macros_consistent, resolve_zero_macro, usable_label
 from app.sources import Found, SourceUnavailable, drop, gtin14, is_internal, weighed_code
@@ -454,7 +454,8 @@ class Lookup:
         deadline = _now() + self.settings.barcode_timeout_seconds
         return await self._by_code(weighed_code(scanned) or scanned, contract, deadline, miss, scanned, by_digits=True)
 
-    async def ai(self, q: str, refresh: bool) -> Tuple[int, dict]:
+    async def ai(self, q: str, refresh: bool) -> Tuple:
+        """The status and the body, and the headers when there are any."""
         if not self.gemini.enabled:
             return 503, {"found": False, "query": q, "reason": "ai_disabled"}
         question = q.strip()
@@ -471,7 +472,8 @@ class Lookup:
                 return 504, {"error": "timeout"}
             except Exception as e:
                 if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
-                    return 429, {"found": False, "query": q, "reason": "ai_rate_limited"}
+                    body = {"error": "rate_limited", "found": False, "query": q, "reason": "ai_rate_limited"}
+                    return 429, body, {"Retry-After": str(max(1, math.ceil(retry_seconds(str(e), default=60.0))))}
                 return 502, {"found": False, "query": q, "reason": "ai_error"}
         if not row:
             return 404, {"found": False, "query": q, "reason": "no_macros"}

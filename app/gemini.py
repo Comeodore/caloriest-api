@@ -137,7 +137,7 @@ _FENCE = re.compile(r"```(?:json)?", re.IGNORECASE)
 _NON_SLUG = re.compile(r"[^\w]+", re.UNICODE)
 
 
-def _retry_seconds(msg: str, default: float = 12.0) -> float:
+def retry_seconds(msg: str, default: float = 12.0) -> float:
     m = re.search(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s", msg)
     if not m:
         m = re.search(r"retry in (\d+(?:\.\d+)?)s", msg)
@@ -309,7 +309,7 @@ class GeminiClient:
                 is_429 = "429" in msg or "RESOURCE_EXHAUSTED" in msg
                 is_503 = "503" in msg or "UNAVAILABLE" in msg
                 if is_429 and attempt <= 6:
-                    wait = min(_retry_seconds(msg) + 1.0, 30.0)
+                    wait = min(retry_seconds(msg) + 1.0, 30.0)
                     logger.warning(f"⚠️ gemini emoji '{log_label[:30]}' 429, wait {wait:.0f}s (attempt {attempt}/6)")
                     await asyncio.sleep(wait)
                     continue

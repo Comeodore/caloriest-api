@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
 from zoneinfo import ZoneInfo
 
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, Query, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
@@ -148,6 +148,11 @@ app = FastAPI(
 )
 
 
+@app.exception_handler(401)
+async def unauthorized(request: Request, refused: HTTPException) -> JSONResponse:
+    return JSONResponse({"error": "unauthorized", "detail": refused.detail}, status_code=401)
+
+
 def require_auth(
     authorization: Optional[str] = Header(None),
     x_admin_token: Optional[str] = Header(None),
@@ -188,9 +193,9 @@ async def contract(x_caloriest_contract: Optional[str] = Header(None)) -> int:
     return 2 if NEW_CONTRACT.fullmatch(x_caloriest_contract or "") else 1
 
 
-def _reply(answer: Tuple[int, dict], contract: int) -> JSONResponse:
-    status_code, body = answer
-    return JSONResponse(for_contract(contract, body), status_code=status_code)
+def _reply(answer: Tuple, contract: int) -> JSONResponse:
+    status_code, body, *headers = answer
+    return JSONResponse(for_contract(contract, body), status_code, *headers)
 
 
 @app.get("/v1/search", dependencies=[Depends(require_auth)])
