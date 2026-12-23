@@ -1,55 +1,15 @@
 import asyncio
 import logging
+import uuid
 from contextlib import asynccontextmanager
-from typing import AsyncIterator, Optional
+from typing import AsyncIterator, Optional, Union
 
 import asyncpg
 
+from app.sessions import Session, authenticate
+from app.sources import gtin14
+
 logger = logging.getLogger(__name__)
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS products (
-    slug        text PRIMARY KEY,
-    name        text,
-    brand       text,
-    kcal        double precision,
-    protein     double precision,
-    fat         double precision,
-    carbs       double precision,
-    barcode     text,
-    source      text DEFAULT 'unknown',
-    fetched_at  timestamptz DEFAULT now(),
-    updated_at  timestamptz DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS idx_products_barcode ON products (barcode) WHERE barcode IS NOT NULL;
-
-CREATE TABLE IF NOT EXISTS gemini_queries (
-    query_norm  text PRIMARY KEY,
-    slug        text,
-    found       boolean NOT NULL DEFAULT true,
-    created_at  timestamptz DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS recipe_shares (
-    token       text PRIMARY KEY,
-    owner_uid   text NOT NULL,
-    v           int NOT NULL,
-    payload     jsonb NOT NULL,
-    created_at  timestamptz DEFAULT now(),
-    expires_at  timestamptz NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_recipe_shares_owner ON recipe_shares (owner_uid);
-CREATE INDEX IF NOT EXISTS idx_recipe_shares_expires ON recipe_shares (expires_at);
-
-CREATE TABLE IF NOT EXISTS recipe_images (
-    id          text PRIMARY KEY,
-    owner_uid   text NOT NULL,
-    size_bytes  bigint NOT NULL,
-    created_at  timestamptz DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS idx_recipe_images_owner ON recipe_images (owner_uid);
-"""
-
 
 # Out of reach, starting, stopping, or out of connections. Any other error of Postgres is ours.
 _OUTAGE = (
@@ -57,7 +17,15 @@ _OUTAGE = (
     asyncpg.PostgresConnectionError,
     asyncpg.OperatorInterventionError,
     asyncpg.InsufficientResourcesError,
+    asyncpg.LockNotAvailableError,
 )
+
+
+Owner = Union[str, uuid.UUID]  # the Firebase uid of an old build, or the id of an account
+
+
+def _owner_column(owner: Owner) -> str:
+    return "user_id" if isinstance(owner, uuid.UUID) else "owner_uid"
 
 
 class DatabaseUnavailable(Exception):
@@ -72,17 +40,7 @@ class Database:
 
     async def connect(self) -> None:
         self._pool = await asyncpg.create_pool(self._dsn, min_size=1, max_size=5)
-        async with self._pool.acquire() as conn:
-            await conn.execute(SCHEMA)
-            await conn.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS is_liquid boolean")
-            await conn.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS unit text")
-            await conn.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS default_serving_g double precision")
-            await conn.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS serving_name text")
-            await conn.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS emoji text")
-            await conn.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS image_url text")
-            await conn.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS barcodes text[]")
-            await conn.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS package_g double precision")
-        logger.info("✅ DB connected + schema ready")
+        logger.info("✅ DB connected")
 
     async def close(self) -> None:
         if self._pool:
@@ -110,15 +68,14 @@ class Database:
             return dict(row) if row else None
 
     async def get_product_by_barcode(self, barcode: str) -> Optional[dict]:
-        stripped = barcode.lstrip("0") or barcode
         async with self._connection() as conn:
             row = await conn.fetchrow(
                 """
                 SELECT * FROM products
-                WHERE barcode = $1 OR ltrim(barcode, '0') = $2
+                WHERE barcode = $1
                 ORDER BY updated_at DESC LIMIT 1
                 """,
-                barcode, stripped,
+                gtin14(barcode),
             )
             return dict(row) if row else None
 
@@ -128,10 +85,10 @@ class Database:
             rows = await conn.fetch(
                 """
                 SELECT * FROM products
-                WHERE (ltrim(barcode, '0') = ltrim($1, '0') OR $1 = ANY(barcodes)) AND source = ANY($2::text[])
+                WHERE (barcode = $1 OR $1 = ANY(barcodes)) AND source = ANY($2::text[])
                 ORDER BY updated_at DESC
                 """,
-                barcode, sources,
+                gtin14(barcode), sources,
             )
             return [dict(row) for row in rows]
 
@@ -146,7 +103,6 @@ class Database:
         carbs: Optional[float],
         barcode: Optional[str] = None,
         is_liquid: Optional[bool] = None,
-        unit: Optional[str] = None,
         source: Optional[str] = None,
         default_serving_g: Optional[float] = None,
         serving_name: Optional[str] = None,
@@ -158,8 +114,8 @@ class Database:
         async with self._connection() as conn:
             row = await conn.fetchrow(
                 """
-                INSERT INTO products (slug, name, brand, kcal, protein, fat, carbs, barcode, is_liquid, unit, source, default_serving_g, serving_name, emoji, image_url, barcodes, package_g, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, 'unknown'), $12, $13, $14, $15, $16, $17, now())
+                INSERT INTO products (slug, name, brand, kcal, protein, fat, carbs, barcode, is_liquid, source, default_serving_g, serving_name, emoji, image_url, barcodes, package_g, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, 'unknown'), $11, $12, $13, $14, $15, $16, now())
                 ON CONFLICT (slug) DO UPDATE SET
                     name      = COALESCE(EXCLUDED.name, products.name),
                     brand     = COALESCE(EXCLUDED.brand, products.brand),
@@ -169,7 +125,6 @@ class Database:
                     carbs     = COALESCE(EXCLUDED.carbs, products.carbs),
                     barcode   = COALESCE(EXCLUDED.barcode, products.barcode),
                     is_liquid = COALESCE(EXCLUDED.is_liquid, products.is_liquid),
-                    unit      = COALESCE(EXCLUDED.unit, products.unit),
                     source    = COALESCE(EXCLUDED.source, products.source),
                     default_serving_g = COALESCE(EXCLUDED.default_serving_g, products.default_serving_g),
                     serving_name      = COALESCE(EXCLUDED.serving_name, products.serving_name),
@@ -180,7 +135,7 @@ class Database:
                     updated_at = now()
                 RETURNING *
                 """,
-                slug, name, brand, kcal, protein, fat, carbs, barcode, is_liquid, unit, source, default_serving_g, serving_name, emoji, image_url, barcodes, package_g,
+                slug, name, brand, kcal, protein, fat, carbs, gtin14(barcode) or None, is_liquid, source, default_serving_g, serving_name, emoji, image_url, barcodes, package_g,
             )
             return dict(row)
 
@@ -206,20 +161,28 @@ class Database:
                 query_norm, slug, found,
             )
 
+    async def delete_old_misses(self, days: int) -> int:
+        """The questions without an answer that would be asked again anyway."""
+        async with self._connection() as conn:
+            result = await conn.execute(
+                "DELETE FROM gemini_queries WHERE NOT found AND created_at < now() - make_interval(days => $1)", days
+            )
+            return int(result.split()[-1])
+
     async def count(self) -> dict:
         async with self._connection() as conn:
             total = await conn.fetchval("SELECT count(*) FROM products")
             with_bc = await conn.fetchval("SELECT count(*) FROM products WHERE barcode IS NOT NULL")
             return {"products": total, "with_barcode": with_bc}
 
-    async def create_share(self, token: str, owner_uid: str, v: int, payload_json: str, expires_at) -> None:
+    async def create_share(self, token: str, owner: Owner, v: int, payload_json: str, expires_at) -> None:
         async with self._connection() as conn:
             await conn.execute(
-                """
-                INSERT INTO recipe_shares (token, owner_uid, v, payload, expires_at)
+                f"""
+                INSERT INTO recipe_shares (token, {_owner_column(owner)}, v, payload, expires_at)
                 VALUES ($1, $2, $3, $4::jsonb, $5)
                 """,
-                token, owner_uid, v, payload_json, expires_at,
+                token, owner, v, payload_json, expires_at,
             )
 
     async def get_share(self, token: str) -> Optional[dict]:
@@ -230,9 +193,9 @@ class Database:
             )
             return dict(row) if row else None
 
-    async def delete_shares_for_owner(self, owner_uid: str) -> int:
+    async def delete_shares_for_owner(self, owner: Owner) -> int:
         async with self._connection() as conn:
-            result = await conn.execute("DELETE FROM recipe_shares WHERE owner_uid = $1", owner_uid)
+            result = await conn.execute(f"DELETE FROM recipe_shares WHERE {_owner_column(owner)} = $1", owner)
             return int(result.split()[-1]) if result else 0
 
     async def delete_expired_shares(self) -> int:
@@ -251,11 +214,9 @@ class Database:
         async with self._connection() as conn:
             return await conn.fetchval("SELECT true FROM recipe_images WHERE id = $1", image_id) or False
 
-    async def count_recipe_images_for_owner(self, owner_uid: str) -> int:
+    async def count_recipe_images_for_owner(self, owner: Owner) -> int:
         async with self._connection() as conn:
-            return await conn.fetchval(
-                "SELECT count(*) FROM recipe_images WHERE owner_uid = $1", owner_uid
-            )
+            return await conn.fetchval(f"SELECT count(*) FROM recipe_images WHERE {_owner_column(owner)} = $1", owner)
 
     async def delete_recipe_image(self, image_id: str, owner_uid: str) -> bool:
         async with self._connection() as conn:
@@ -265,10 +226,30 @@ class Database:
             )
             return bool(result) and int(result.split()[-1]) > 0
 
-    async def recipe_images_of_owner(self, owner_uid: str) -> list[str]:
+    async def delete_recipe_images_of_owner(self, owner: Owner) -> list[str]:
+        """The ids of the photos whose rows are gone. All of them or, when one is still shown somewhere, none."""
         async with self._connection() as conn:
-            return [row["id"] for row in await conn.fetch("SELECT id FROM recipe_images WHERE owner_uid = $1", owner_uid)]
+            rows = await conn.fetch(f"DELETE FROM recipe_images WHERE {_owner_column(owner)} = $1 RETURNING id", owner)
+            return [row["id"] for row in rows]
 
-    async def delete_recipe_images(self, image_ids: list[str]) -> None:
+    async def recipe_image_ids(self) -> set[str]:
         async with self._connection() as conn:
-            await conn.execute("DELETE FROM recipe_images WHERE id = ANY($1::text[])", image_ids)
+            return {row["id"] for row in await conn.fetch("SELECT id FROM recipe_images")}
+
+    async def session(self, token: str) -> Session:
+        """Who is behind a token of ours, for the routes that are not part of the sync."""
+        async with self._connection() as conn:
+            return await authenticate(conn, token)
+
+    async def has_moved(self, uid: str) -> bool:
+        """The data of this user is in Postgres since the import, and only the new app may change it. A trial copy moves nobody."""
+        async with self._connection() as conn:
+            return await conn.fetchval("SELECT EXISTS (SELECT FROM imported_accounts WHERE firebase_uid = $1 AND NOT trial)", uid)
+
+    async def erase_trial_copy(self, uid: str) -> list[str]:
+        """The ids of its photos, whose rows are gone with it."""
+        async with self._connection() as conn:
+            rows = await conn.fetch(
+                "SELECT erase_account(user_id) AS id FROM imported_accounts WHERE firebase_uid = $1 AND trial", uid
+            )
+            return [row["id"] for row in rows]

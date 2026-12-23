@@ -82,7 +82,6 @@ def _row(dish: Dish) -> dict:
         "brand": _BRAND,
         **{key: round(getattr(dish, key) * 100 / dish.portion_g, 1) for key in ("kcal", "protein", "fat", "carbs")},
         "is_liquid": False,
-        "unit": "g",
         "source": "gemini",  # an installed app fails on a source it does not know
         "default_serving_g": dish.portion_g,
         "serving_name": dish.serving_name,

@@ -1,6 +1,8 @@
 import asyncio
+import os
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
@@ -8,6 +10,7 @@ from google.api_core.exceptions import InvalidArgument, ServiceUnavailable
 
 from app import auth, main
 from app.firestore_client import FirestoreClient
+from app.photos import ASIDE_SECONDS, SweepRefused
 from conftest import ADMIN
 
 SUBCOLLECTIONS = ("diary", "foods", "dishes", "ingredients", "weights", "private")
@@ -202,9 +205,8 @@ INCOMPLETE = (503, {"error": "deletion_incomplete"})
 
 
 @pytest.fixture
-def folder(tmp_path, monkeypatch):
-    monkeypatch.setattr(main.recipe_images, "_dir", tmp_path)
-    return tmp_path
+def folder(photo_folder):
+    return photo_folder
 
 
 @pytest.fixture
@@ -227,7 +229,7 @@ def data_of(api, db, store, folder, signed_in):
         return {
             "documents": len([path for path in store.docs if path.split("/")[1] == uid]),
             "photos": len([row for row in db.recipe_images.values() if row["owner_uid"] == uid]),
-            "files": len([path for path in folder.iterdir() if owners[path.stem] == uid]),
+            "files": len([path for path in folder.glob("*.jpg") if owners[path.stem] == uid]),
             "shares": len([row for row in db.shares.values() if row["owner_uid"] == uid]),
         }
 
@@ -293,9 +295,7 @@ async def fail_later(*args):
 
 
 @pytest.mark.parametrize("owner, method, failure, left", [
-    ("db", "recipe_images_of_owner", fail_later, {"photos": 2, "files": 2, "shares": 2}),
-    ("recipe_images", "delete", fail, {"photos": 2, "files": 2, "shares": 2}),
-    ("db", "delete_recipe_images", fail_later, {"photos": 2, "files": 0, "shares": 2}),
+    ("db", "delete_recipe_images_of_owner", fail_later, {"photos": 2, "files": 2, "shares": 2}),
     ("db", "delete_shares_for_owner", fail_later, {"photos": 0, "files": 0, "shares": 2}),
 ])
 def test_a_repeat_finishes_what_a_failure_left(data_of, delete_account, caplog, owner, method, failure, left):
@@ -309,21 +309,105 @@ def test_a_repeat_finishes_what_a_failure_left(data_of, delete_account, caplog, 
     assert (data_of("ann"), data_of("bob")) == (NOTHING, EVERYTHING)
 
 
-def test_a_file_that_stays_can_be_deleted_later(data_of, delete_account, monkeypatch):
-    """Its row is the only trace of whose it is."""
-    delete, works = main.recipe_images.delete, [True, False]
+def sweep(known, **options):
+    return tuple(asyncio.run(main.photos.sweep(set(known), **options)))
 
-    def second_fails(image_id):
-        if works and not works.pop(0):
-            fail()
-        delete(image_id)
 
-    monkeypatch.setattr(main.recipe_images, "delete", second_fails)
-    assert delete_account() == INCOMPLETE
-    assert (data_of("ann")["photos"], data_of("ann")["files"]) == (2, 1)
+def files_in(folder):
+    return sorted(str(path.relative_to(folder)) for path in folder.rglob("*.jpg"))
 
-    assert delete_account() == (200, {"deleted": True})
-    assert data_of("ann") == NOTHING
+
+def test_a_file_that_the_disk_keeps_goes_with_the_next_clean_up(data_of, delete_account, db, folder):
+    """It is out of sight at once, and gone the next night, not a month later. Also when the clean-up refuses the rest."""
+    unlink = Path.unlink
+    with pytest.MonkeyPatch.context() as broken:
+        broken.setattr(Path, "unlink", lambda path, **more: fail() if path.suffix == ".jpg" else unlink(path, **more))
+        assert delete_account() == (200, {"deleted": True})
+    assert data_of("ann") == NOTHING and len(list((folder / "deleting").iterdir())) == 2
+    with pytest.raises(SweepRefused):
+        sweep({}, grace=0)
+    assert list((folder / "deleting").iterdir()) == []
+    assert data_of("bob") == EVERYTHING
+
+
+def test_a_file_without_a_row_waits_a_month(data_of, db, folder):
+    rows = set(db.recipe_images)
+    lost = sorted(rows)[0]
+    rows.remove(lost)
+    aside = folder / f"aside/{lost}.jpg"
+    assert sweep(rows) == (0, 0, 0)  # younger than an hour: its upload may still run
+    assert sweep(rows, grace=0) == (1, 0, 0) and sweep(rows, grace=0) == (0, 0, 0)
+    for age, left in ((ASIDE_SECONDS - 60, True), (ASIDE_SECONDS + 60, False)):
+        os.utime(aside, (time.time() - age,) * 2)
+        sweep(rows)
+        assert aside.exists() == left
+    assert files_in(folder) == sorted(f"{photo}.jpg" for photo in rows)
+
+
+def test_a_wrong_database_costs_no_photo(data_of, db, folder):
+    """Empty, then one that knows few of the files, then the right one."""
+    everybody, files = sorted(db.recipe_images), files_in(folder)
+    for known in ((), everybody[:1]):
+        with pytest.raises(SweepRefused, match="none of them was moved"):
+            sweep(known, grace=0)
+        assert files_in(folder) == files
+    assert sweep(everybody[:3], grace=0) == (1, 0, 0)
+    assert sweep(everybody, grace=0) == (0, 1, 0)
+    assert files_in(folder) == files
+
+
+def test_a_deletion_that_was_rolled_back_gives_the_files_back(data_of, db, folder):
+    """The machine died before the COMMIT, so the rows are there and the files are set aside."""
+    everybody, files = sorted(db.recipe_images), files_in(folder)
+    asyncio.run(main.photos.set_aside(everybody[:2]))
+    assert sweep(everybody) == (0, 2, 0) and files_in(folder) == files
+
+
+def test_a_deletion_while_a_clean_up_runs(folder, monkeypatch):
+    """The clean-up read the rows before the COMMIT, and puts the file back in the middle of the removal."""
+    unlink, moved = Path.unlink, []
+    asyncio.run(main.photos.write("one", JPEG))
+    asyncio.run(main.photos.set_aside(["one"]))
+
+    def in_between(path, **options):
+        unlink(path, **options)
+        if path.name == "one.jpg" and not moved:
+            moved.append(main.photos._move("one", main.photos.deleting, main.photos.folder))
+    monkeypatch.setattr(Path, "unlink", in_between)
+    asyncio.run(main.photos.remove(["one"]))
+    assert moved and files_in(folder) == []
+
+
+@pytest.mark.parametrize("method, path, content", [
+    ("POST", "/v1/recipe-share", None), ("DELETE", "/v1/recipe-share", None), ("POST", "/v1/recipe-image", JPEG),
+    ("POST", "/v1/recipe-image/{photo}/copy", None), ("DELETE", "/v1/recipe-image/{photo}", None), ("DELETE", "/v1/recipe-image", None)])
+def test_an_account_that_was_imported_is_changed_by_no_old_build(api, db, data_of, signed_in, method, path, content):
+    photo = next(i for i, row in db.recipe_images.items() if row["owner_uid"] == "ann")
+    db.moved.add("ann")
+    more = {"content": content} if content else {"json": SHARE} if method == "POST" else {}
+    refused = api.request(method, path.format(photo=photo), headers=signed_in("ann"), **more)
+    assert (refused.status_code, refused.json()["error"]) == (409, "account_moved")
+    assert (data_of("ann"), data_of("bob")) == (EVERYTHING, EVERYTHING)
+    assert api.request(method, path.format(photo=photo), headers=signed_in("bob"), **more).status_code == 200
+
+
+def test_an_account_that_will_move_is_frozen_before_the_import(api, db, data_of, delete_account, signed_in, monkeypatch):
+    """Deleted between the export and the import, it would be imported anyway."""
+    monkeypatch.setattr(main.settings, "moved_uids", "someone, ann\n")
+    status, body = delete_account("ann")
+    assert (status, body["error"]) == (503, "account_moved")
+    assert api.delete("/v1/recipe-image", headers=signed_in("ann")).status_code == 409
+    assert (data_of("ann"), data_of("bob")) == (EVERYTHING, EVERYTHING)
+    assert delete_account("bob") == (200, {"deleted": True})
+
+
+def test_an_account_that_was_imported_is_not_deleted_by_an_old_build(db, data_of, delete_account):
+    """503: at any other refusal the installed app erases the account by itself and removes the sign-in."""
+    db.moved.add("ann")
+    status, body = delete_account("ann")
+    assert (status, body["error"]) == (503, "account_moved")
+    assert (data_of("ann"), data_of("bob")) == (EVERYTHING, EVERYTHING)
+    assert delete_account("bob") == (200, {"deleted": True})
 
 
 def test_an_account_that_takes_too_long(data_of, delete_account, store, limits, monkeypatch):

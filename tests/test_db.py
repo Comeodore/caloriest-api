@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import asyncpg
 import pytest
 
+from app import migrate
 from app.db import Database
 
 DSN = os.environ.get("TEST_DATABASE_URL")
@@ -13,12 +14,13 @@ pytestmark = pytest.mark.skipif(not DSN, reason="TEST_DATABASE_URL is not set")
 
 
 def with_database(scenario):
-    """Runs `scenario(db)` on an empty schema."""
+    """Runs `scenario(db)` on empty tables made by the migrations."""
 
     async def run():
         conn = await asyncpg.connect(DSN)
         await conn.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
         await conn.close()
+        await migrate.run("up", DSN)
         db = Database(DSN, timeout=5)
         await db.connect()
         try:
@@ -27,16 +29,6 @@ def with_database(scenario):
             await db.close()
 
     return asyncio.run(run())
-
-
-def test_the_schema_can_be_applied_twice():
-    async def scenario(db):
-        again = Database(DSN, timeout=5)
-        await again.connect()
-        await again.close()
-        return await db.count()
-
-    assert with_database(scenario) == {"products": 0, "with_barcode": 0}
 
 
 def test_an_upsert_keeps_what_the_new_record_lacks():
@@ -103,14 +95,33 @@ def test_the_pack_size_is_kept():
     assert with_database(scenario)["package_g"] == 500
 
 
-def test_photos_of_a_user_are_listed_and_deleted():
+def test_old_questions_without_an_answer_are_deleted():
+    async def scenario(db):
+        for key, slug, found in (("old miss", None, False), ("old answer", "gemini-a", True)):
+            await db.set_query_alias(key, slug, found)
+        async with db._connection() as conn:
+            await conn.execute("UPDATE gemini_queries SET created_at = now() - interval '2 days'")
+        await db.set_query_alias("new miss", None, False)
+        deleted = await db.delete_old_misses(1)
+        return deleted, [bool(await db.get_query_alias(key)) for key in ("old miss", "old answer", "new miss")]
+
+    assert with_database(scenario) == (1, [False, True, True])
+
+
+def test_photos_of_a_user_are_deleted_and_named():
     async def scenario(db):
         for image_id, owner in (("a1", "ann"), ("a2", "ann"), ("b1", "bob")):
             await db.create_recipe_image(image_id, owner, 5)
-        mine = await db.recipe_images_of_owner("ann")
-        await db.create_recipe_image("a3", "ann", 5)
-        await db.delete_recipe_images(mine)
-        await db.delete_recipe_images([])
-        return sorted(mine), await db.recipe_images_of_owner("ann"), await db.recipe_images_of_owner("bob")
+        return sorted(await db.delete_recipe_images_of_owner("ann")), await db.delete_recipe_images_of_owner("ann"), await db.recipe_image_ids()
 
-    assert with_database(scenario) == (["a1", "a2"], ["a3"], ["b1"])
+    assert with_database(scenario) == (["a1", "a2"], [], {"b1"})
+
+
+def test_an_imported_user_has_moved():
+    async def scenario(db):
+        async with db._connection() as conn:
+            await conn.execute("INSERT INTO users (id) VALUES ('00000000-0000-4000-8000-000000000001')")
+            await conn.execute("INSERT INTO imported_accounts VALUES ('00000000-0000-4000-8000-000000000001', 'ann', 1)")
+        return await db.has_moved("ann"), await db.has_moved("bob")
+
+    assert with_database(scenario) == (True, False)

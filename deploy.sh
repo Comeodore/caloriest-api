@@ -9,8 +9,14 @@
 # fails after the swap, the old container keeps (or gets back) its place.
 # `:latest` is the image that runs, `:previous` the one that ran before it.
 #
-# HOST=user@your-server is required. The server needs bash, docker and curl, and in REMOTE_DIR
-# the files .env and firebase-adc.json. This script never copies or replaces them, nor images/.
+# A deploy applies the pending files of migrations/ first, after a dump of the database, while the old container
+# still runs: every migration works with the image before it. A rollback changes no schema.
+#
+# HOST=user@your-server is required, and DB_CONTAINER, the container of Postgres, when there is something to migrate.
+# The server needs bash, docker and curl, and in REMOTE_DIR the files .env and firebase-adc.json. This script never
+# copies or replaces them, nor images/. apple-key.p8 there is the key of Sign in with Apple; without it nobody signs in with
+# Apple, and everything else works. .env.migrate there holds MIGRATION_DATABASE_URL, the role that may change the
+# schema; without that file the migrations run as the role of the service.
 set -euo pipefail
 
 SSH_PORT="${SSH_PORT:-22}"
@@ -19,6 +25,8 @@ IMAGE="${IMAGE:-caloriest-api}"
 CONTAINER="${CONTAINER:-caloriest-api}"
 HOST_PORT="${HOST_PORT:-9995}" # only when there is no container yet to take the port from
 HEALTH_SECONDS="${HEALTH_SECONDS:-30}"
+DB_CONTAINER="${DB_CONTAINER:-}"
+BACKUP_DIR="${BACKUP_DIR:-$REMOTE_DIR-backups}" # not inside REMOTE_DIR: the copy of the code deletes what it does not know
 KEEP=5
 
 REVISION=org.opencontainers.image.revision
@@ -63,11 +71,42 @@ check_secrets() {
 run_container() { # name, image, more options of docker run
   local name="$1" image="$2"
   shift 2
+  [ ! -s "$REMOTE_DIR/apple-key.p8" ] || set -- -v "$REMOTE_DIR/apple-key.p8:/app/apple-key.p8:ro" "$@"
   docker run -d --name "$name" \
     --env-file "$REMOTE_DIR/.env" \
     -v "$REMOTE_DIR/firebase-adc.json:/app/firebase-adc.json:ro" \
     -v "$REMOTE_DIR/images:/data/images" \
     "$@" "$image" >/dev/null
+}
+
+migrate() { # image, command
+  local env_file="$REMOTE_DIR/.env"
+  [ ! -s "$REMOTE_DIR/.env.migrate" ] || env_file="$REMOTE_DIR/.env.migrate"
+  docker run --rm --env-file "$env_file" "$1" python -m app.migrate "$2" 2>&1
+}
+
+dump_database() { # name of the file
+  local database file="$BACKUP_DIR/$1.dump"
+  [ -n "$DB_CONTAINER" ] || die "set DB_CONTAINER, the container of Postgres on the server, for the dump before a migration"
+  database="$(sed -nE 's#^DATABASE_URL=[^?]*/([A-Za-z0-9_-]+)(\?.*)?$#\1#p' "$REMOTE_DIR/.env")"
+  [ -n "$database" ] || die "DATABASE_URL in .env does not end with the name of a database"
+  mkdir -p "$BACKUP_DIR"
+  chmod 700 "$BACKUP_DIR"
+  (umask 077 && docker exec "$DB_CONTAINER" sh -c 'exec pg_dump -Fc -U "$POSTGRES_USER" "$1"' sh "$database" >"$file.part") &&
+    docker exec -i "$DB_CONTAINER" pg_restore -l <"$file.part" >/dev/null ||
+    { rm -f "$file.part"; die "the dump before the migration failed, nothing was changed"; }
+  mv "$file.part" "$file"
+  say "    dump: $file"
+  find "$BACKUP_DIR" -name '*.dump' | sort -r | tail -n +$((KEEP + 1)) | while read -r file; do rm -f "$file"; done
+}
+
+update_schema() { # image, tag
+  local pending
+  pending="$(migrate "$1" pending)" || { say "$pending"; die "the state of the schema is unclear, nothing was changed"; }
+  [ -n "$pending" ] || return 0
+  say "==> migrate the database:" $pending
+  dump_database "$2"
+  migrate "$1" up || die "the migration failed and was undone, the old container still runs"
 }
 
 published_port() {
@@ -157,6 +196,8 @@ release() { # tag, "built" when the image is new
   fi
   host_port="${host_port:-$HOST_PORT}"
 
+  [ -z "$2" ] || update_schema "$image" "$tag"
+
   say "==> try $tag beside the running container"
   run_container "$CONTAINER-next" "$image" -e BACKFILL_COLLECTIONS= -p 127.0.0.1::9999
   port="$(docker port "$CONTAINER-next" 9999/tcp | head -1 | sed 's/.*://')"
@@ -226,7 +267,7 @@ on_server_main() {
 
 on_server() {
   ssh -p "$SSH_PORT" "$HOST" "$(printf '%q ' env "REMOTE_DIR=$REMOTE_DIR" "IMAGE=$IMAGE" "CONTAINER=$CONTAINER" \
-    "HOST_PORT=$HOST_PORT" "HEALTH_SECONDS=$HEALTH_SECONDS" bash -s -- --on-server "$@")" <deploy.sh
+    "HOST_PORT=$HOST_PORT" "HEALTH_SECONDS=$HEALTH_SECONDS" "DB_CONTAINER=$DB_CONTAINER" "BACKUP_DIR=$BACKUP_DIR" bash -s -- --on-server "$@")" <deploy.sh
 }
 
 deploy() {

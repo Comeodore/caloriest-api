@@ -107,25 +107,3 @@ class ImageStore:
 
 
 JPEG_MAGIC = b"\xff\xd8\xff"
-
-
-class RecipeImageStore:
-    def __init__(self, storage_dir: str):
-        self._dir = Path(storage_dir)
-
-    def prepare(self) -> None:
-        self._dir.mkdir(parents=True, exist_ok=True)
-        logger.info(f"📷 recipe-image store ready at {self._dir}")
-
-    def path_for(self, image_id: str) -> Path:
-        return self._dir / f"{image_id}.jpg"
-
-    def write(self, image_id: str, data: bytes) -> Path:
-        path = self.path_for(image_id)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_bytes(data)
-        tmp.replace(path)
-        return path
-
-    def delete(self, image_id: str) -> None:
-        self.path_for(image_id).unlink(missing_ok=True)

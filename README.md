@@ -1,9 +1,10 @@
 # caloriest-api
 
-The backend of the Caloriest iOS app: it finds foods and their nutrition, and keeps shared recipes and
-recipe photos. FastAPI and Postgres in one container behind Cloudflare. The app's own data (diary, foods,
-recipes, weights) lives in Firestore; this service only touches it in the nightly emoji job and when an
-account is deleted.
+The backend of the Caloriest iOS app: it finds foods and their nutrition, keeps shared recipes and recipe
+photos, and holds the accounts and the data of the new app (diary, foods, recipes, weights). FastAPI and
+Postgres in one container behind Cloudflare. Installed builds from before that keep their data in Firestore;
+this service touches it in the nightly emoji job and when such an account is deleted. The move from there is
+described in `docs/ops/firebase-exit.md`.
 
 ## Sources
 
@@ -44,7 +45,9 @@ fail on an unknown `source`, so VARUS is not even asked for them. New fields are
 
 ## Routes
 
-Food lookups need `Authorization: Bearer <Firebase ID token>` or `X-Admin-Token`.
+A caller is a session of the new app (`Authorization: Bearer cal_...`) or a Firebase ID token of an installed
+build. The first characters decide, and every route but the sync takes both. Food lookups also take
+`X-Admin-Token`.
 
 | Route | Answer |
 |---|---|
@@ -61,25 +64,52 @@ User data needs the bearer token of its owner; reading a shared recipe or a phot
 | `POST /v1/recipe-share`, `GET /v1/recipe-share/{token}`, `DELETE /v1/recipe-share` | recipes shared for 30 days |
 | `POST /v1/recipe-image`, `GET`/`DELETE /v1/recipe-image/{id}`, `DELETE /v1/recipe-image` | recipe photos, JPEG, 5 MB, 500 per user |
 | `POST /v1/recipe-image/{id}/copy` | the caller's own copy of a photo, for an imported recipe |
-| `DELETE /v1/account` | deletes everything of the caller: Firestore, photos, shares; needs a sign-in from the last 10 minutes |
+| `DELETE /v1/account` | deletes everything of the caller; needs a sign-in from the last 10 minutes |
+
+An old build cannot change an account that was imported: 409 `account_moved`, and 503 for `DELETE /v1/account`,
+because that build takes any other refusal for "not supported" and erases Firestore by itself.
 
 Errors are JSON with a stable `error` or `reason`: `unauthorized`, `reauth_required`, `rate_limited`
 (with `Retry-After`), `sources_unavailable`, `unavailable`, `timeout`, `invalid_payload`, `payload_too_large`,
 `no_macros` (with the name and what else is known).
 
+The accounts and the sync of the new app. `app/sync.py` lists every request and answer; `tests/phone.py` is the
+other side of it.
+
+| Route | Answer |
+|---|---|
+| `POST /v1/session` | Sign in with Apple: `{identityToken, code, nonce, localUser}`. One session per account |
+| `POST /v1/session/confirm` | the same person is at the phone, before an account is deleted |
+| `DELETE /v1/session` | sign out |
+| `POST /v1/changes` | one change of the user, 2 MB |
+| `GET /v1/data?epoch=&knownRevision=` | everything of the user, or 204 when the phone has it |
+| `POST /v1/data` | the whole copy of a phone, after the server was restored from a backup, 50 MB |
+
+A session hears its errors as `{"code": ...}` on every route: 401 `session_ended`, `invalid_token`,
+`reauth_required`, `apple_refused`; 409 `stale`, `epoch_changed`, `server_behind`, `replace_not_allowed`,
+`different_apple_account`, `photo_in_use`; 410 `account_deleted`; 413 and 422 `refused` with a `reason`; 426
+`app_too_old`; 503 `unavailable`, `apple_unavailable`, `deletion_incomplete`. The checks of a body come before
+the owner is known and keep the older form: 413 `invalid_size`, 415 `jpeg_only`, 429 `image_quota_exceeded`.
+
 Others: `GET /healthz` (503 when the database does not answer), `GET /v1/status`, the universal links
 (`/.well-known/apple-app-site-association`, `/r/{token}`), and with the `X-Admin-Token` header
 `/docs`, `/openapi.json`, `/v1/backfill/emoji`, `/v1/backfill/images` and their `/status`.
 
-The emoji job runs by itself once a night between 02:00 and 06:00 Kyiv time. The image job runs only by hand.
+The emoji job runs by itself once a night between 02:00 and 06:00 Kyiv time, and before it a clean-up: old
+questions without an answer, changes applied more than 90 days ago, and photo files without a row, which wait
+30 days in `aside/`. When most files have no row it moves none and says so in the log: look whether this is the
+right database, then `python -m app.photos /data/images/recipe --even-most`. The image job runs only by hand.
 
 ## Development
 
     ./test.sh                          # everything, in Docker with a throwaway Postgres
     ./test.sh tests/test_lookups.py    # arguments go to pytest
+    SIMULATOR_RUNS=3000 ./test.sh tests/test_simulator.py -s   # a phone against the server, more random runs
     tests/deploy_test.sh               # deploy.sh against the local Docker
+    tests/serve.sh 8787                # the service with a fake Apple, for the tests of the app
+    ops/firebase-exit/rehearsal.sh DUMP EXPORT                 # the move from Firebase on a copy of production
 
-Tests never reach the network: retailers, Firebase and Gemini are faked, and an undescribed request fails
+Tests never reach the network: retailers, Firebase, Apple and Gemini are faked, and an undescribed request fails
 the test. `requirements.txt` lists the direct dependencies, `requirements.lock` every installed version; the
 image installs the lock file.
 
@@ -90,11 +120,22 @@ image installs the lock file.
     HOST=user@server ./deploy.sh rollback [tag]    # the previous image, or the named one
 
 The new image first answers `/healthz` beside the running container and is swapped in only then. If it fails
-after the swap, the old container comes back by itself. A rollback does not undo schema changes, which is why
-they only ever add. `.env` and `firebase-adc.json` stay on the server and are never copied.
+after the swap, the old container comes back by itself. `.env`, `firebase-adc.json` and `apple-key.p8` stay on
+the server and are never copied.
+
+### The schema
+
+`migrations/` holds it as numbered SQL files, `app/migrate.py` applies them, and only `deploy.sh` runs that: after a
+dump (`DB_CONTAINER=<container of Postgres>` is needed for it) and before the new image is tried. Then the old image runs
+on the new schema, and a rollback does too, so a file has to work with the image of the release before it. What an old
+image still uses is dropped one release later. An applied file is never edited, a mistake is corrected by the next one.
 
 ## Settings (`.env`)
 
 Required: `DATABASE_URL`, `GEMINI_API_KEY`, `ADMIN_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS`. Everything else
 has a default in `app/config.py`. `GEMINI_MODEL` has to be Gemini 3 or newer: older ones cannot
 search and answer in a fixed form at once. It also has to support `GEMINI_THINKING_LEVEL`.
+
+Sign in with Apple needs `APPLE_TEAM_ID`, `APPLE_KEY_ID` and the key as `apple-key.p8` beside `.env`, mode 600.
+`deploy.sh` mounts it read-only where `APPLE_KEY_FILE` looks for it, and `APPLE_BUNDLE_ID` is the app's. Without
+them the service runs, says so in its first log lines, and answers 503 `apple_unavailable` to a sign-in.

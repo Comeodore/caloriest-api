@@ -1,0 +1,482 @@
+"""The server side of the sync protocol: plain functions over asyncpg. The routes are in app/main.py.
+
+Every function answers (status, body). tests/phone.py is the other side, the reference for the app. Who is calling, signing
+in and out and deleting the account are in app/sessions.py; here they only get their place in the protocol.
+
+A change:  {"id", "epoch", "baseRevision", "inserts": {table: [row]}, "updates": {table: [part of a row]},
+            "deletes": {table: [key]}}, with the names of tables.py. An insert has every field, an update has the key and
+            what changed (null clears, an absent field stays), a recipe has its whole ingredient list. The three
+            sections and the tables in them may be left out. Any name that is not one of these is refused.
+A whole copy, POST /v1/data:  {"epoch", "lineage", "data": {table: [row]}} with every table of the app's contract, also the
+            empty ones. Tables that came later are left as they are.
+`contract` is the number in the header X-Caloriest-Contract, the version of tables.py that the app was built for.
+The order of the checks is part of the protocol: contract, session, epoch, change id, base revision, content.
+
+    200 {"revision"}                 applied now, or earlier: a repeat hears the revision it was applied at
+    204                              (download) nothing newer than knownRevision
+    401 session_ended, invalid_token the phone keeps its copy and its queue, and asks to sign in
+    409 stale                        the phone downloads and applies its queue on top
+    409 epoch_changed                the server was restored: the phone gives its copy back if it is ahead, or downloads
+    409 replace_not_allowed          somebody wrote after the restore, or this copy is not ahead: download
+    409 server_behind                never while a restore is made with restore.sh: the phone stops and keeps everything
+    410 account_deleted              the phone erases its copy
+    413, 422 refused {"reason"}      the content is wrong: the phone undoes this change and tells the user. A refused
+                                     whole copy stops the sync: the phone keeps everything and says so
+    426 app_too_old                  the phone keeps everything, stops, and asks for the update of the app
+    503 unavailable, 5xx, no answer  nothing is wrong with the request: the phone tries it again later
+
+    Signing in:   200 {"userId", "token", "localCopy"}; 401 apple_refused, 503 apple_unavailable, 422 refused
+    Confirming:   200; 409 different_apple_account
+    Deleting the account:   200 {"deleted", "appleRevoked"}; 401 reauth_required (confirm first, then repeat);
+                  503 deletion_incomplete (nothing was committed, repeat it); 410 on a repeat is "done"
+"""
+import functools
+import itertools
+import json
+import re
+import uuid
+from datetime import date, datetime, timezone
+from decimal import Decimal
+
+import asyncpg
+
+from app import sessions
+from app.sessions import UUID_TEXT, Refused
+from app.tables import (ADDED_TABLES, COLUMNS, CONTRACT, DELETE_ORDER, GROUPS, INSERT_ORDER, KEY, OLDEST, REPLACED_BY_INSERT, as_known,
+                        in_postgres, known_fields, known_tables, upgraded)
+
+MAX_CHANGE_BYTES = 2_000_000
+MAX_CHANGE_ROWS = 5_000
+MAX_COPY_BYTES = 50_000_000
+MAX_TEXT = 60_000  # like the longest text of the schema
+
+# Set once, when the row is made.
+IMMUTABLE = {"createdAt"}
+
+DATE_TEXT = re.compile(r"\d{4}-\d\d-\d\d")
+TIME_TEXT = re.compile(r"\d{4}-\d\d-\d\dT([01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\d{3}Z")  # Python takes 24:00 as the next day
+PHOTO_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def refused(reason):
+    return Refused(422, "refused", reason=reason)
+
+
+def require(condition):
+    if not condition:
+        raise ValueError
+
+
+def check_contract(contract):
+    if contract < OLDEST:
+        raise Refused(426, "app_too_old", oldest=OLDEST)
+    if contract > CONTRACT:
+        raise Refused(503, "unavailable")   # an older server for a moment, after a rollback
+
+
+def parse(text, limit):
+    def no_constant(name):
+        raise ValueError(name)  # NaN and Infinity are not JSON
+
+    if len(text) > limit:
+        raise refused("too_large")
+    try:
+        return json.loads(text, parse_float=Decimal, parse_constant=no_constant)
+    except (ValueError, RecursionError, ArithmeticError):  # ArithmeticError: an exponent beyond Decimal
+        raise refused("not_json")
+
+
+# A lock that somebody holds too long, a statement over the limit, a deadlock, no connection.
+TEMPORARY = (asyncpg.LockNotAvailableError, asyncpg.OperatorInterventionError, asyncpg.TransactionRollbackError,
+             asyncpg.PostgresConnectionError, asyncpg.InsufficientResourcesError, asyncpg.InterfaceError, OSError)
+
+
+def answered(method):
+    """Every way out of a request is an answer. Only a mistake of this code is left as an exception, a 500."""
+    @functools.wraps(method)
+    async def call(*args, **kwargs):
+        try:
+            return await method(*args, **kwargs)
+        except Refused as answer:
+            return answer.status, answer.body
+        except (asyncpg.IntegrityConstraintViolationError, asyncpg.DataError) as error:
+            return 422, {"code": "refused", "reason": getattr(error, "constraint_name", None) or "invalid_value"}
+        except asyncpg.ProgramLimitExceededError:   # a text too long for an index: it will never fit
+            return 422, {"code": "refused", "reason": "too_large"}
+        except TEMPORARY:
+            return 503, {"code": "unavailable"}
+    return call
+
+
+# The same limits that ops/firebase-exit/roles.sql gives to the role of the service, also before that file ran.
+LIMITS = {"statement_timeout": "5s", "lock_timeout": "2s", "idle_in_transaction_session_timeout": "10s"}
+
+
+async def connect(dsn):
+    """Connections of its own: a change holds one for longer than the 2 seconds of app/db.py. The role has 20, and a deploy
+    runs two containers."""
+    return await asyncpg.create_pool(dsn, min_size=1, max_size=5, timeout=5, command_timeout=65, server_settings=LIMITS)
+
+
+class Server:
+    """`pool` comes from `connect`, and is there once the service has started. `apple` is an Apple or a stand-in."""
+
+    def __init__(self, pool, apple, photos, new_id=uuid.uuid4, new_secret=sessions.new_secret):
+        self.pool, self.apple, self.photos = pool, apple, photos
+        self.new_id, self.new_secret = new_id, new_secret
+
+    async def every_night(self):
+        async with self.pool.acquire() as db:
+            await db.execute("DELETE FROM applied_changes WHERE applied_at < now() - interval '90 days'")
+
+    # -- the three requests of the sync ------------------------------------------------------------------------------
+
+    @answered
+    async def change(self, token, text, contract=CONTRACT):
+        """POST /v1/changes. One change is one action of the user and one transaction."""
+        check_contract(contract)
+        change = parse(text, MAX_CHANGE_BYTES)
+        change_id, epoch, base = self._envelope(change)
+        async with self.pool.acquire() as db, db.transaction():
+            user, _ = await self._lock(db, token, epoch)
+            # Before anything that can refuse: a change that was applied stays applied, whatever the rules are now.
+            applied = await db.fetchval(
+                "SELECT revision FROM applied_changes WHERE user_id = $1 AND change_id = $2", user.user_id, change_id)
+            if applied is not None:
+                return 200, {"revision": applied}
+            if base > user.revision:
+                raise Refused(409, "server_behind")
+            if base < user.revision:
+                raise Refused(409, "stale", revision=user.revision)
+            await self._apply(db, user.user_id, change, contract)
+            await db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+            revision = await self.raise_revision(db, user.user_id)
+            await db.execute("INSERT INTO applied_changes (user_id, change_id, revision) VALUES ($1, $2, $3)",
+                             user.user_id, change_id, revision)
+        return 200, {"revision": revision}
+
+    @answered
+    async def data(self, token, epoch=None, known_revision=None, contract=CONTRACT):
+        """GET /v1/data. Everything of the user in one consistent read, or 204 when the phone has it already."""
+        check_contract(contract)
+        async with self.pool.acquire() as db, db.transaction(isolation="repeatable_read", readonly=True):
+            user = await sessions.authenticate(db, token)
+            current = await self._check_epoch(db, user, epoch, only_if_given=True)
+            if known_revision is not None and known_revision > user.revision:
+                raise Refused(409, "server_behind")
+            if known_revision == user.revision:
+                return 204, {}
+            return 200, await self._dataset(db, user, current, contract)
+
+    @answered
+    async def replace(self, token, text, contract=CONTRACT):
+        """POST /v1/data. After a restore from a backup: a phone that has newer data gives back its whole copy."""
+        check_contract(contract)
+        copy = parse(text, MAX_COPY_BYTES)
+        if not isinstance(copy, dict) or set(copy) != {"epoch", "lineage", "data"}:
+            raise refused("envelope")
+        lineage, data = copy["lineage"], self._section(copy, "data", contract)
+        if set(data) != set(known_tables(contract)):
+            raise refused("data")   # a table that is not named would be emptied
+        if not isinstance(lineage, dict) or not lineage or not all(
+                type(r) is int and 0 <= r < 2 ** 53 and UUID_TEXT.fullmatch(e) for e, r in lineage.items()):
+            raise refused("lineage")
+        # Seconds of work for a large copy, so before the user is locked. What is wrong is said in its turn.
+        rows, wrong = {}, None
+        try:
+            rows = self._rows(data, contract)
+        except Refused as answer:
+            wrong = answer
+        async with self.pool.acquire() as db, db.transaction():
+            user, current = await self._lock(db, token, copy["epoch"])
+            # Revision 0 is the empty account: every copy grew out of it.
+            holds_it = any(revision == 0 or lineage.get(epoch, -1) >= revision
+                           for epoch, revision in _restored_from(user).items())
+            if not holds_it or max(lineage.values()) <= user.revision:
+                raise Refused(409, "replace_not_allowed")
+            if wrong:
+                raise wrong
+            # The references of 50 MB are checked in one statement: over a second here, so more than the usual 5 may
+            # be needed on a slow machine.
+            await db.execute("SET LOCAL statement_timeout = '60s'")
+            for table in DELETE_ORDER + ["profiles"]:
+                if table in known_tables(contract):
+                    await db.execute(f"DELETE FROM {in_postgres(table)} WHERE user_id = $1", user.user_id)
+            await self._forget_lost_photos(db, user.user_id, rows)
+            await self._insert(db, user.user_id, rows, contract)
+            await self._release(db, user.user_id, contract)
+            await db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+            merged = {e: max(user.lineage.get(e, 0), lineage.get(e, 0)) for e in {**user.lineage, **lineage}}
+            # Above everything in the lineage: this is what makes a second replace in the epoch impossible.
+            revision = max(user.revision, *merged.values()) + 1
+            await db.execute("UPDATE users SET revision = $2, lineage = $3 WHERE id = $1",
+                             user.user_id, revision, json.dumps(merged))
+            return 200, await self._dataset(db, sessions.Session(user.user_id, revision, merged), current, contract)
+
+    # -- the account -------------------------------------------------------------------------------------------------
+
+    @answered
+    async def sign_in(self, proof, local_user=None):
+        """POST /v1/session. `proof` is (identity token, code, raw nonce) of Apple's sheet."""
+        user_id, token, local_copy = await sessions.start_session(
+            self.pool, self.apple, *proof, local_user=local_user, new_id=self.new_id, new_secret=self.new_secret)
+        return 200, {"userId": str(user_id), "token": token, "localCopy": local_copy}
+
+    @answered
+    async def confirm(self, token, proof):
+        """POST /v1/session/confirm. Before DELETE /v1/account, which takes a sign-in of the last 10 minutes."""
+        await sessions.confirm_session(self.pool, self.apple, token, *proof)
+        return 200, {}
+
+    @answered
+    async def sign_out(self, token):
+        """DELETE /v1/session. Also stops a request of this phone that is still on its way."""
+        async with self.pool.acquire() as db:
+            await sessions.sign_out(db, token)
+        return 200, {}
+
+    @answered
+    async def delete_account(self, token):
+        """DELETE /v1/account."""
+        return 200, await sessions.delete_account(self.pool, self.apple, token, self.photos)
+
+    @answered
+    async def add_photo(self, token, data=b""):
+        """The file first: a file without a row is swept, a row without a file would show nothing for ever."""
+        photo_id = str(self.new_id())
+        async with self.pool.acquire() as db, db.transaction():
+            user = await sessions.lock_session(db, token)
+            await self.photos.write(photo_id, data)
+            await db.execute("INSERT INTO recipe_images (id, user_id, size_bytes) VALUES ($1, $2, $3)",
+                             photo_id, user.user_id, len(data))
+        return 200, {"id": photo_id}
+
+    @answered
+    async def delete_photo(self, token, photo_id):
+        """Never changes a recipe: a photo that a recipe shows is refused by the reference. The row, then the file."""
+        if not isinstance(photo_id, str) or not PHOTO_ID.fullmatch(photo_id):
+            raise refused("photoId")
+        try:
+            async with self.pool.acquire() as db, db.transaction():
+                user = await sessions.lock_session(db, token)
+                mine = await db.fetchval("DELETE FROM recipe_images WHERE user_id = $1 AND id = $2 RETURNING true",
+                                         user.user_id, photo_id)
+        except asyncpg.ForeignKeyViolationError:
+            raise Refused(409, "photo_in_use") from None
+        if mine:
+            await self.photos.remove([photo_id])
+        return 200, {"deleted": bool(mine)}
+
+    async def raise_revision(self, db, user_id):
+        """Every transaction that writes a synced row of a user, an import too: lock the user row first, this last."""
+        return await db.fetchval("UPDATE users SET revision = revision + 1 WHERE id = $1 RETURNING revision", user_id)
+
+    # -- checks ------------------------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _envelope(change):
+        try:
+            require(set(change) <= {"id", "epoch", "baseRevision", "inserts", "updates", "deletes"})
+            change_id, epoch, base = change["id"], change["epoch"], change["baseRevision"]
+            require(UUID_TEXT.fullmatch(change_id) and UUID_TEXT.fullmatch(epoch) and type(base) is int)
+            return uuid.UUID(change_id), epoch, base
+        except (KeyError, TypeError, ValueError):
+            raise refused("envelope")
+
+    async def _lock(self, db, token, epoch):
+        user = await sessions.lock_session(db, token)
+        return user, await self._check_epoch(db, user, epoch)
+
+    @staticmethod
+    async def _check_epoch(db, user, epoch, only_if_given=False):
+        current = str(await db.fetchval("SELECT epoch FROM server_state"))
+        if epoch != current and not (only_if_given and epoch is None):
+            raise Refused(409, "epoch_changed", epoch=current, restoredFrom=_restored_from(user))
+        return current
+
+    # -- writing -----------------------------------------------------------------------------------------------------
+
+    async def _apply(self, db, user_id, change, contract=CONTRACT):
+        inserts, updates, deletes = (self._section(change, name, contract) for name in ("inserts", "updates", "deletes"))
+        rows = [(t, r) for section in (inserts, updates, deletes) for t, table in section.items() for r in table]
+        if len(rows) > MAX_CHANGE_ROWS:
+            raise refused("too_large")
+
+        for table in DELETE_ORDER:
+            if table in deletes:
+                kind = COLUMNS[table][KEY[table]]
+                keys = [self._value(table, KEY[table], kind, key) for key in deletes[table]]
+                await db.execute(f"DELETE FROM {in_postgres(table)} WHERE user_id = $1"
+                                 f" AND {in_postgres(KEY[table])} = ANY($2)", user_id, keys)
+        for table in INSERT_ORDER:
+            if table in updates:
+                await self._update(db, user_id, table, updates[table], contract)
+        await self._insert(db, user_id, self._rows(inserts, contract), contract)
+        await self._release(db, user_id, contract)
+
+    @staticmethod
+    async def _release(db, user_id, contract):
+        """Rows of tables that the app does not know, of a row it took away: it could not say what should become of them,
+        and the reference would refuse a change that is right for all the app knows."""
+        for table, (since, references) in ADDED_TABLES.items():
+            for field, target in references.items() if since > contract else ():
+                await db.execute(
+                    f"DELETE FROM {in_postgres(table)} newer WHERE user_id = $1 AND {in_postgres(field)} IS NOT NULL AND NOT EXISTS ("
+                    f"SELECT FROM {in_postgres(target)} old WHERE (old.user_id, old.{in_postgres(KEY[target])})"
+                    f" = (newer.user_id, newer.{in_postgres(field)}))", user_id)
+
+    @staticmethod
+    def _section(change, name, contract):
+        section = change.get(name, {})
+        allowed = [table for table in (DELETE_ORDER if name == "deletes" else INSERT_ORDER) if table in known_tables(contract)]
+        if not isinstance(section, dict) or not all(
+                table in allowed and isinstance(rows, list) for table, rows in section.items()):
+            raise refused(name)
+        return section
+
+    def _rows(self, tables, contract):
+        return {table: [self._row(table, row, contract, whole=True) for row in tables[table]] for table in INSERT_ORDER if tables.get(table)}
+
+    async def _insert(self, db, user_id, tables, contract):
+        for table, rows in tables.items():
+            columns = [column for column in COLUMNS[table] if column != "ingredients"]
+            marks = ", ".join(f"${n}" for n in range(2, len(columns) + 2))
+            sql = f"INSERT INTO {in_postgres(table)} (user_id, {', '.join(map(in_postgres, columns))}) VALUES ($1, {marks})"
+            if table in REPLACED_BY_INSERT:
+                target = "user_id" + (f", {in_postgres(KEY[table])}" if KEY[table] else "")
+                sets = ", ".join(f"{in_postgres(column)} = excluded.{in_postgres(column)}"
+                                 for column in columns if column != KEY[table] and column in known_fields(table, contract))
+                sql += f" ON CONFLICT ({target}) DO UPDATE SET {sets}"
+            await db.executemany(sql, [[user_id, *(row[column] for column in columns)] for row in rows])
+            if table == "recipes":
+                await self._write_ingredients(db, user_id, rows)
+
+    async def _update(self, db, user_id, table, rows, contract):
+        key, stored = KEY[table], in_postgres(table)
+        rows = [self._row(table, row, contract, whole=False) for row in rows]
+        if key:
+            found = await db.fetchval(f"SELECT count(*) FROM {stored} WHERE user_id = $1 AND {in_postgres(key)} = ANY($2)",
+                                      user_id, [row[key] for row in rows])
+        else:
+            found = await db.fetchval(f"SELECT count(*) FROM {stored} WHERE user_id = $1", user_id)
+        if found != len(rows):
+            raise refused("missing_row")
+        # In the order given: "hide this one, show that one" with one barcode works in only one order.
+        for columns, group in itertools.groupby(rows, key=lambda row: [c for c in row if c not in (key, "ingredients")]):
+            if columns:
+                sets = ", ".join(f"{in_postgres(column)} = ${n}" for n, column in enumerate(columns, 3 if key else 2))
+                await db.executemany(
+                    f"UPDATE {stored} SET {sets} WHERE user_id = $1" + (f" AND {in_postgres(key)} = $2" if key else ""),
+                    [[user_id, *([row[key]] if key else []), *(row[c] for c in columns)] for row in group])
+        if table == "recipes":
+            await self._write_ingredients(db, user_id, [row for row in rows if "ingredients" in row])
+
+    @staticmethod
+    async def _write_ingredients(db, user_id, recipes):
+        await db.execute("DELETE FROM recipe_ingredients WHERE user_id = $1 AND recipe_id = ANY($2)",
+                         user_id, [recipe["id"] for recipe in recipes])
+        await db.executemany(
+            "INSERT INTO recipe_ingredients (user_id, id, recipe_id, food_id, position, grams)"
+            " VALUES ($1, $2, $3, $4, $5, $6)",
+            [(user_id, row_id, recipe["id"], food_id, position, grams)
+             for recipe in recipes for position, (row_id, food_id, grams) in enumerate(recipe["ingredients"])])
+
+    @staticmethod
+    async def _forget_lost_photos(db, user_id, data):
+        """The rows of photos uploaded after the backup are gone. A recipe is worth more than its photo."""
+        known = {row["id"] for row in await db.fetch("SELECT id FROM recipe_images WHERE user_id = $1", user_id)}
+        for recipe in data.get("recipes", []):
+            if recipe["photoId"] not in known:
+                recipe["photoId"] = None
+
+    def _row(self, table, row, contract, whole):
+        """Checked against the version of the app, then brought to the newest one."""
+        columns, key, known = COLUMNS[table], KEY[table], known_fields(table, contract)
+        if not isinstance(row, dict):
+            raise refused("row")
+        fields = set(row) - {key}
+        if whole and set(row) != known:
+            raise refused(f"{table}_fields")
+        if not whole and (not fields or not fields <= known - IMMUTABLE or (key and key not in row)):
+            raise refused(f"{table}_fields")
+        for group in GROUPS.get(table, []):
+            if not whole and fields & group and not group & known <= fields:
+                raise refused(f"{table}_incomplete_group")
+        row = upgraded(table, row, contract, whole)
+        return {column: self._value(table, column, columns[column], row[column]) for column in columns if column in row}
+
+    def _value(self, table, column, kind, value):
+        """The stored value is exactly the sent one, or the change is refused. Nothing is rounded or cut.
+
+        Shapes are checked here; ranges, closed sets and NOT NULL are the schema's.
+        """
+        try:
+            if value is None:
+                require(column not in (KEY[table], "ingredients"))
+                return None
+            if kind == "bool":
+                require(type(value) is bool)
+                return value
+            if kind == "int":
+                require(type(value) in (int, Decimal) and abs(value) < 2 ** 31 and value == int(value))
+                return int(value)
+            if kind in (1, 3):
+                require(type(value) in (int, Decimal))
+                number = Decimal(value)
+                require(abs(number) < 10 ** 9 and number == round(number, kind))
+                return number
+            if kind == "ingredients":
+                require(isinstance(value, list) and all(
+                    isinstance(item, dict) and set(item) == {"id", "foodId", "grams"} for item in value))
+                return [(self._value(table, KEY[table], "uuid", item["id"]), self._value(table, KEY[table], "uuid", item["foodId"]),
+                         self._value(table, "grams", 1, item["grams"])) for item in value]
+            require(type(value) is str)
+            if kind == "uuid":
+                require(UUID_TEXT.fullmatch(value))  # lower case only: the phone compares ids as text
+                return uuid.UUID(value)
+            if kind == "date":
+                require(DATE_TEXT.fullmatch(value))
+                return date.fromisoformat(value)
+            if kind == "time":
+                require(TIME_TEXT.fullmatch(value))
+                return datetime.fromisoformat(value)
+            require(len(value) <= MAX_TEXT)
+            return value
+        except (ValueError, TypeError, ArithmeticError):
+            raise refused(f"{table}_{column}")
+
+    # -- reading -----------------------------------------------------------------------------------------------------
+
+    @staticmethod
+    async def _dataset(db, user, epoch, contract=CONTRACT):
+        data = {}
+        for table in INSERT_ORDER:
+            columns = [column for column in COLUMNS[table] if column != "ingredients"]
+            rows = await db.fetch(f"SELECT {', '.join(map(in_postgres, columns))} FROM {in_postgres(table)}"
+                                  " WHERE user_id = $1 ORDER BY 1", user.user_id)
+            data[table] = [{column: _plain(value) for column, value in zip(columns, row)} for row in rows]
+        lists = {recipe["id"]: [] for recipe in data["recipes"]}
+        for row in await db.fetch("SELECT recipe_id, id, food_id, grams FROM recipe_ingredients WHERE user_id = $1"
+                                  " ORDER BY recipe_id, position", user.user_id):
+            lists[str(row["recipe_id"])].append(
+                {"id": str(row["id"]), "foodId": str(row["food_id"]), "grams": float(row["grams"])})
+        for recipe in data["recipes"]:
+            recipe["ingredients"] = lists[recipe["id"]]
+        if contract < CONTRACT:
+            data = {table: [as_known(table, row, contract) for row in data[table]] for table in known_tables(contract)}
+        return {"epoch": epoch, "revision": user.revision, "lineage": user.lineage, "data": data}
+
+
+def _plain(value):
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{value.microsecond // 1000:03}Z"
+    if isinstance(value, (date, uuid.UUID)):
+        return str(value)
+    return value
+
+
+def _restored_from(user):
+    """The states this copy came back as, or nothing once anything was written in the current epoch."""
+    return {epoch: revision for epoch, revision in user.lineage.items() if revision == user.revision}

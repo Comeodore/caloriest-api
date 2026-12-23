@@ -1,4 +1,6 @@
 *
 !app
+!migrations
+!ops
 !requirements.lock
 **/__pycache__

@@ -6,11 +6,7 @@ from app.db import DatabaseUnavailable
 JPEG = b"\xff\xd8\xff\xe0" + b"0" * 64
 SHARE = {"v": 1, "d": [{"n": "Борщ", "ing": [], "raw": 100, "t": {}, "p": {}}]}
 
-
-@pytest.fixture(autouse=True)
-def photo_folder(tmp_path, monkeypatch):
-    monkeypatch.setattr(main.recipe_images, "_dir", tmp_path)
-    return tmp_path
+pytestmark = pytest.mark.usefixtures("photo_folder")
 
 
 def test_shared_recipe_round_trip(api, signed_in):
@@ -35,7 +31,7 @@ def test_photo_round_trip(api, signed_in, photo_folder):
     assert api.get(f"/v1/recipe-image/{photo}", headers={}).content == JPEG
     assert api.delete(f"/v1/recipe-image/{photo}", headers=signed_in("bob")).json() == {"deleted": False}
     assert api.delete(f"/v1/recipe-image/{photo}", headers=signed_in("ann")).json() == {"deleted": True}
-    assert list(photo_folder.iterdir()) == []
+    assert list(photo_folder.glob("**/*.jpg*")) == []
 
 
 def test_only_jpeg_photos(api, signed_in):
@@ -58,7 +54,7 @@ def test_a_copied_photo_outlives_the_original(api, db, signed_in, photo_folder, 
     assert api.delete("/v1/recipe-image", headers=signed_in("bob")).json() == {"deleted": 1}
     assert api.get(f"/v1/recipe-image/{photo}", headers={}).status_code == 404
     assert api.get(f"/v1/recipe-image/{copy}", headers={}).content == JPEG
-    assert [path.name for path in photo_folder.iterdir()] == [f"{copy}.jpg"]
+    assert [path.name for path in photo_folder.glob("**/*.jpg*")] == [f"{copy}.jpg"]
 
 
 def test_copying_a_photo_that_is_gone(api, db, signed_in, photo_folder, photo):
@@ -90,7 +86,7 @@ def test_a_photo_that_is_not_recorded_leaves_no_file(api, db, signed_in, monkeyp
     monkeypatch.setattr(db, "create_recipe_image", fail)
     assert api.post(f"/v1/recipe-image/{photo}/copy", headers=signed_in("ann")).status_code == 503
     assert api.post("/v1/recipe-image", content=JPEG, headers=signed_in("ann")).status_code == 503
-    assert [path.name for path in photo_folder.iterdir()] == [f"{photo}.jpg"]
+    assert [path.name for path in photo_folder.glob("**/*.jpg*")] == [f"{photo}.jpg"]
 
 
 def test_the_log_names_nobody(api, signed_in, caplog):

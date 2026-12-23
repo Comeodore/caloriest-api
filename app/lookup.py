@@ -36,15 +36,6 @@ def _text(v) -> Optional[str]:
     return (v.strip() or None) if isinstance(v, str) else None
 
 
-def _coerce_is_liquid(is_liquid, unit):
-    u = (unit or "").strip().lower()
-    if u in ("мл", "ml", "л", "l"):
-        return True
-    if u in ("г", "g", "гр", "кг", "kg"):
-        return False
-    return is_liquid
-
-
 def _unit_for(is_liquid) -> Optional[str]:
     if is_liquid is True:
         return "ml"
@@ -111,7 +102,6 @@ def _product_row(mapped: dict, code: Optional[str]) -> dict:
         "barcode": code or next(iter(barcodes), None),
         "barcodes": barcodes or None,
         "is_liquid": liq,
-        "unit": _unit_for(liq),
         "source": mapped["provenance"],
         "package_g": _package(mapped),
         "default_serving_g": _default_serving(liq, mapped.get("packSize")),
@@ -226,7 +216,6 @@ def _gemini_row(data: dict, code: Optional[str], known: dict, name: Optional[str
         **numbers,
         "barcode": code,
         "is_liquid": is_liquid,
-        "unit": _unit_for(is_liquid),
         "source": "gemini",
         "package_g": _package(known),
         "default_serving_g": _num(data.get("serving_g")) or None,
@@ -263,8 +252,8 @@ class Lookup:
             "slug": row.get("slug"),
             "name": strip_pack_size(strip_brand_from_name(row.get("name"), row.get("brand"))),
             "brand": row.get("brand"),
-            "isLiquid": _coerce_is_liquid(row.get("is_liquid"), row.get("unit")),
-            "unit": row.get("unit"),
+            "isLiquid": row.get("is_liquid"),
+            "unit": _unit_for(row.get("is_liquid")),
             "packageG": row.get("package_g"),
             "defaultServingG": row.get("default_serving_g"),
             "servingName": row.get("serving_name"),

@@ -11,8 +11,10 @@ os.environ["GEMINI_API_KEY"] = ""
 import httpx
 import pytest
 
+from accounts import fake, in_database, template  # noqa: F401
 from app import main
 from app.db import DatabaseUnavailable
+from app.photos import Photos
 
 ADMIN = {"X-Admin-Token": "test-admin"}
 
@@ -56,7 +58,7 @@ class Upstreams:
 class FakeDatabase:
     """The methods of app.db.Database, in memory. `down = True` makes every call fail like an outage."""
 
-    FIELDS = ("name", "brand", "kcal", "protein", "fat", "carbs", "barcode", "is_liquid", "unit", "source",
+    FIELDS = ("name", "brand", "kcal", "protein", "fat", "carbs", "barcode", "is_liquid", "source",
               "default_serving_g", "serving_name", "emoji", "image_url", "barcodes", "package_g")
 
     def __init__(self):
@@ -65,6 +67,7 @@ class FakeDatabase:
         self.aliases = {}
         self.shares = {}
         self.recipe_images = {}
+        self.moved = set()
 
     def _check(self):
         if self.down:
@@ -149,14 +152,24 @@ class FakeDatabase:
         del self.recipe_images[image_id]
         return True
 
-    async def recipe_images_of_owner(self, owner_uid):
+    async def delete_recipe_images_of_owner(self, owner_uid):
         self._check()
-        return [i for i, row in self.recipe_images.items() if row["owner_uid"] == owner_uid]
+        mine = [i for i, row in self.recipe_images.items() if row["owner_uid"] == owner_uid]
+        for image_id in mine:
+            del self.recipe_images[image_id]
+        return mine
 
-    async def delete_recipe_images(self, image_ids):
+    async def recipe_image_ids(self):
         self._check()
-        for image_id in image_ids:
-            self.recipe_images.pop(image_id, None)
+        return set(self.recipe_images)
+
+    async def erase_trial_copy(self, uid):
+        self._check()
+        return []
+
+    async def has_moved(self, uid):
+        self._check()
+        return uid in self.moved
 
 
 class FakeGemini:
@@ -250,6 +263,15 @@ def gemini(monkeypatch):
 @pytest.fixture
 def api(upstreams, db, gemini):
     return Api()
+
+
+@pytest.fixture
+def photo_folder(tmp_path, monkeypatch):
+    photos = Photos(tmp_path)
+    photos.prepare()
+    monkeypatch.setattr(main, "photos", photos)
+    monkeypatch.setattr(main.server, "photos", photos)
+    return tmp_path
 
 
 @pytest.fixture

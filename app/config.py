@@ -39,7 +39,14 @@ class Settings(BaseSettings):
     recipe_image_max_bytes: int = 5 * 1024 * 1024
     recipe_image_max_per_user: int = 500
 
+    # Sign in with Apple. Without the first two or the file the service runs and answers 503 to a sign-in.
+    apple_team_id: str = ""
+    apple_key_id: str = ""
+    apple_bundle_id: str = "comeodore.Caloriest"
+    apple_key_file: str = "/app/apple-key.p8"
+
     admin_token: str = ""
+    moved_uids: str = ""  # Firebase uids whose accounts move to the new server, from before the last export on
     firebase_project_id: str = "caloriest-febf1"
     backfill_gemini_model: str = ""
     backfill_collections: str = "foods,ingredients,dishes,diary"

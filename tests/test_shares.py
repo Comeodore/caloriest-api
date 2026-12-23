@@ -3,7 +3,6 @@ import json
 
 import pytest
 
-from app import main
 
 PER_100G = {"k": 250.5, "p": 10, "f": 12.25, "c": 30}
 INGREDIENT = {"n": "Буряк", "b": "Ферма", "g": 250, "p": PER_100G, "l": False, "e": "🥕", "s": "zakaz"}
@@ -154,8 +153,7 @@ class TestSize:
             assert body.read == 0
 
 
-def test_a_photo_at_the_limit_is_stored(api, signed_in, tmp_path, monkeypatch):
-    monkeypatch.setattr(main.recipe_images, "_dir", tmp_path)
+def test_a_photo_at_the_limit_is_stored(api, signed_in, photo_folder):
     photo = b"\xff\xd8\xff" + b"x" * (5 * MB - 3)
 
     assert api.post("/v1/recipe-image", headers=signed_in("ann"), content=photo).status_code == 200

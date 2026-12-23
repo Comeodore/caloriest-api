@@ -71,19 +71,13 @@ async def timed(call):
     return (task.exception() or task.result()), time.monotonic() - started
 
 
-@pytest.fixture(autouse=True)
-def photo_folder(tmp_path, monkeypatch):
-    monkeypatch.setattr(main.recipe_images, "_dir", tmp_path)
-    return tmp_path
-
-
 @pytest.mark.parametrize("method, path, body", ROUTES, ids=lambda value: value if isinstance(value, str) else "")
 def test_a_database_that_refuses(api, db, signed_in, photo_folder, method, path, body):
     db.down = True
     answer = api.request(method, path, headers=signed_in("ann"), **body)
 
     assert (answer.status_code, answer.json()) == (503, {"error": "unavailable"})
-    assert list(photo_folder.iterdir()) == []
+    assert list(photo_folder.glob("**/*.jpg*")) == []
 
 
 def test_health(api, db):
@@ -122,7 +116,7 @@ class TestHanging:
         assert answers.pop(("GET", "/healthz")) == (503, {"ok": False, "error": "unavailable"}, True)
         assert answers == {(method, path): (503, {"error": "unavailable"}, True) for method, path, _ in ROUTES}
         assert afterwards == 200
-        assert list(photo_folder.iterdir()) == []
+        assert list(photo_folder.glob("**/*.jpg*")) == []
 
     def test_more_calls_than_connections(self):
         async def scenario():

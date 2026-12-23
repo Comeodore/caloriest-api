@@ -15,6 +15,7 @@ cleanup() {
   local status=$?
   set +e
   [ "$status" -eq 0 ] || { echo "--- the last output of deploy.sh"; cat "$OUT"; }
+  docker rm -f "$NAME-db" >/dev/null 2>&1
   docker ps -aq --filter "label=$NAME" | xargs docker rm -f >/dev/null 2>&1
   docker images -q --filter "label=$NAME" | sort -u | xargs docker rmi -f >/dev/null 2>&1
   rm -rf "$WORK"
@@ -55,16 +56,22 @@ STUB
 chmod +x "$WORK/bin/ssh" "$WORK/bin/rsync"
 export PATH="$WORK/bin:$PATH"
 
-printf 'ADMIN_TOKEN=%s\nBACKFILL_COLLECTIONS=foods\n' "$SECRET" >"$SERVER/.env"
+printf 'ADMIN_TOKEN=%s\nBACKFILL_COLLECTIONS=foods\nDATABASE_URL=postgresql://role:%s@db.invalid:5432/food?a=b/c\n' "$SECRET" "$SECRET" >"$SERVER/.env"
 echo '{"key": "adc"}' >"$SERVER/firebase-adc.json"
 echo photo >"$SERVER/images/photo.jpg"
+export DB_CONTAINER="$NAME-db" BACKUP_DIR="$WORK/server/backups"
 secrets() { (cd "$SERVER" && ls -li .env firebase-adc.json images/photo.jpg && cksum .env firebase-adc.json images/photo.jpg); }
 SECRETS_BEFORE="$(secrets)"
 
 printf 'FROM busybox:1.37\nLABEL %s=1\nSTOPSIGNAL SIGKILL\nWORKDIR /app\n' "$NAME" | docker build -q -t "$NAME-base" - >/dev/null
 
+# Stands in for Postgres: a dump is its time and the arguments, and it can be told to fail. It has no label of ours.
+docker run -d --name "$NAME-db" -e POSTGRES_USER=admin busybox:1.37 sleep 3600 >/dev/null
+printf '#!/bin/sh\n[ ! -e /broken ] || { echo half; exit 1; }\necho "dump $*"\n' |
+  docker exec -i "$NAME-db" sh -c 'cat >/bin/pg_dump; printf "#!/bin/sh\ngrep -q ^dump\n" >/bin/pg_restore; chmod +x /bin/pg_*'
+
 cp deploy.sh "$REPO/"
-printf 'FROM %s\nCOPY app/ ./\nCMD ["sh", "start.sh"]\n' "$NAME-base" >"$REPO/Dockerfile"
+printf 'FROM %s\nCOPY app/ ./\nENV PATH=/app:/bin\nCMD ["sh", "start.sh"]\n' "$NAME-base" >"$REPO/Dockerfile"
 cat >"$REPO/app/start.sh" <<'STUB'
 echo "stub $(cat version) starts with token $ADMIN_TOKEN"
 [ "$(cat mode)" != crash ] || exit 1
@@ -75,6 +82,17 @@ case "$(cat mode)" in
 esac
 exec httpd -f -p 9999 -h /www
 STUB
+# Stands in for `python -m app.migrate`: the file `schema` names what is pending, "bad..." fails.
+cat >"$REPO/app/python" <<'STUB'
+#!/bin/sh
+[ "$1 $2" = "-m app.migrate" ] || exit 99
+[ ! -e /app/unclear ] || { echo "MIGRATION FAILED: unclear"; exit 1; }
+case "$3" in
+  pending) cat /app/schema 2>/dev/null; exit 0 ;;
+  up) ! grep -q bad /app/schema || { echo "MIGRATION FAILED: 0002_bad.sql"; exit 1; }; echo "applied by ${WHO:-the service}" ;;
+esac
+STUB
+chmod +x "$REPO/app/python"
 echo "not committed" >"$REPO/notes.txt"
 
 commit() { # version, mode
@@ -212,5 +230,68 @@ serves v6
 dated_are "$v1" "$(tag_of HEAD)" $newer
 id_of "$NAME:keep-me" >/dev/null
 id_of "$NAME-other:20200101-000000-aaaaaaa" >/dev/null
+
+scenario "a pending migration: a dump first, then the migration, by the role of .env.migrate"
+dumps() { (cd "$BACKUP_DIR" 2>/dev/null && ls -A) || true; }
+same "dumps so far" "" "$(dumps)"
+echo WHO=migrator >"$SERVER/.env.migrate"
+echo 0002_good.sql >"$REPO/app/schema"
+commit v7 good
+DB_CONTAINER= fails
+said "set DB_CONTAINER"
+serves v6
+succeeds
+said "migrate the database: 0002_good.sql"
+said "applied by migrator"
+serves v7
+same "dump" "$(tag_of HEAD).dump" "$(dumps)"
+same "content of the dump" "dump -Fc -U admin food" "$(cat "$BACKUP_DIR"/*.dump)"
+same "mode of the dump" "-rw-------" "$(ls -l "$BACKUP_DIR"/*.dump | cut -c1-10)"
+[ -s "$SERVER/.env.migrate" ] || fail ".env.migrate was deleted"
+
+scenario "a failed migration, a failed dump and an unclear schema: the old container is not touched"
+running="$(container)"
+echo 0002_bad.sql >"$REPO/app/schema"
+commit v8 good
+fails
+said "0002_bad.sql"
+said "the old container still runs"
+same "container" "$running" "$(container)"
+docker exec "$NAME-db" touch /broken
+echo 0002_good.sql >"$REPO/app/schema"
+commit v9 good
+fails
+said "the dump before the migration failed"
+same "no half dump" "" "$(dumps | grep part || true)"
+docker exec "$NAME-db" rm /broken
+touch "$REPO/app/unclear"
+commit v10 good
+fails
+said "the state of the schema is unclear"
+same "container" "$running" "$(container)"
+serves v7
+
+scenario "a rollback migrates nothing"
+before="$(dumps)"
+succeeds rollback
+! grep -q migrat "$OUT" || fail "a rollback touched the schema"
+same "dumps" "$before" "$(dumps)"
+serves v6
+
+scenario "the key for Apple reaches the container, and is optional"
+mounts() { docker inspect -f '{{range .Mounts}}{{.Destination}} {{.RW}} {{end}}' "$NAME"; }
+! mounts | grep -q apple || fail "a key that is not there was mounted"
+echo key >"$SERVER/apple-key.p8"
+succeeds rollback
+mounts | grep -q "/app/apple-key.p8 false" || fail "the key is not in the container, read-only"
+[ -s "$SERVER/apple-key.p8" ] || fail "the key was deleted"
+
+scenario "five dumps are kept"
+for day in 1 2 3 4 5 6; do echo "dump $day" >"$BACKUP_DIR/2020010$day-000000-aaaaaaa.dump"; done
+rm "$REPO/app/unclear"
+commit v11 good
+succeeds
+same "dumps" 5 "$(dumps | wc -l | tr -d ' ')"
+[ -e "$BACKUP_DIR/$(tag_of HEAD).dump" ] || fail "the newest dump is gone"
 
 echo "all passed"

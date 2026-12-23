@@ -45,7 +45,6 @@ class ImageResolver:
             per100g.get("carbs"),
             barcode=barcode,
             is_liquid=is_liquid,
-            unit=None,
             source=source,
             image_url=image_url,
         )
