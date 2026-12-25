@@ -1,71 +1,19 @@
-"""The routes of the new app over HTTP, on a real Postgres with the rights of the service: every answer of the protocol, both
-kinds of token on the older routes, and an old build of the app after its user was imported."""
+"""The routes of accounts and the sync over HTTP, on a real Postgres with the rights of the service: every answer of the
+protocol, a session on the routes of photos and shares, and what a build from before the accounts hears."""
 import os
 import uuid
 
 import asyncpg
-import httpx
-import pytest
 
-from accounts import add_imported, database, finish_restore, link, service_pool
+from accounts import add_imported, database, finish_restore, link
 from app import main
-from app.db import Database
 from app.sync import MAX_CHANGE_BYTES, MAX_COPY_BYTES
+from conftest import OLD_BUILD
 from test_answers import food, recipe
 
 JPEG = b"\xff\xd8\xff\xe0" + b"0" * 64
 SHARE = {"v": 1, "d": [{"n": "Борщ"}]}
 WEIGHT = {"weights": [{"day": "2026-01-01", "kg": 70.5}]}
-
-
-class Phone:
-    """One signed-in person."""
-
-    def __init__(self, client, fake, person):
-        self.client, self.fake, self.person = client, fake, person
-        self.headers = {"X-Caloriest-Contract": "2"}
-
-    def sheet(self, person=None):
-        return dict(zip(("identityToken", "code", "nonce"), self.fake.sheet(person or self.person)))
-
-    async def ask(self, method, path, status, **more):
-        answer = await self.client.request(method, path, headers={**self.headers, **more.pop("headers", {})}, **more)
-        assert answer.status_code == status, (method, path, answer.status_code, answer.text[:300])
-        return answer.json() if answer.content else None
-
-    async def sign_in(self, **more):
-        answer = await self.ask("POST", "/v1/session", 200, json={**self.sheet(), "localUser": None, **more})
-        self.user, self.token = answer["userId"], answer["token"]
-        self.headers["Authorization"] = f"Bearer {self.token}"
-        self.epoch = (await self.ask("GET", "/v1/data", 200))["epoch"]
-        return answer
-
-    async def change(self, status=200, base=0, **parts):
-        body = {"id": str(uuid.uuid4()), "epoch": self.epoch, "baseRevision": base, **parts}
-        return await self.ask("POST", "/v1/changes", status, json=body)
-
-
-@pytest.fixture
-def running(in_database, fake, photo_folder, upstreams, gemini, monkeypatch):
-    """Runs `scenario(phone, pool)` against the service on a database of its own; `phone("anna")` is a person."""
-
-    def run(scenario):
-        async def go(pool):
-            url = database(await pool.fetchval("SELECT current_database()"))
-            db = Database(f"{url}?role=caloriest_api", 5)
-            await db.connect()
-            for owner in (main, main.lookup, main.picker):
-                monkeypatch.setattr(owner, "db", db)
-            monkeypatch.setattr(main.server, "pool", await service_pool(url, min_size=1, max_size=4))
-            monkeypatch.setattr(main.server, "apple", fake.service())
-            transport = httpx.ASGITransport(app=main.app, raise_app_exceptions=False)
-            async with httpx.AsyncClient(transport=transport, base_url="http://api.test") as client:
-                await scenario(lambda person="anna": Phone(client, fake, person), pool)
-            await main.server.pool.close()
-            await db.close()
-        in_database(go)
-
-    return run
 
 
 def test_a_day_of_a_phone(running):
@@ -193,7 +141,7 @@ def test_an_account_is_confirmed_and_deleted(running, fake, photo_folder):
     running(scenario)
 
 
-def test_the_older_routes_take_a_session_too(running, signed_in):
+def test_photos_and_shares_of_a_session(running):
     async def scenario(phone, pool):
         anna, boris = phone(), phone("boris")
         await anna.sign_in()
@@ -202,8 +150,8 @@ def test_the_older_routes_take_a_session_too(running, signed_in):
         photo = await anna.ask("POST", "/v1/recipe-image", 200, content=JPEG)
         assert photo["url"].endswith(photo["id"])
         copy = (await boris.ask("POST", f"/v1/recipe-image/{photo['id']}/copy", 200))["id"]
-        owners = {row["id"]: (str(row["user_id"]), row["owner_uid"]) for row in await pool.fetch("SELECT * FROM recipe_images")}
-        assert owners == {photo["id"]: (anna.user, None), copy: (boris.user, None)}
+        owners = {row["id"]: str(row["user_id"]) for row in await pool.fetch("SELECT id, user_id FROM recipe_images")}
+        assert owners == {photo["id"]: anna.user, copy: boris.user}
         product = food()
         await anna.change(inserts={"foods": [product], "recipes": [{**recipe(product["id"]), "photoId": photo["id"]}]})
         for path in (f"/v1/recipe-image/{photo['id']}", "/v1/recipe-image"):
@@ -214,12 +162,11 @@ def test_the_older_routes_take_a_session_too(running, signed_in):
         await anna.ask("POST", "/v1/recipe-share", 200, json=SHARE)
         assert await boris.ask("DELETE", "/v1/recipe-share", 200) == {"deleted": 0}
         assert await anna.ask("DELETE", "/v1/recipe-share", 200) == {"deleted": 1}
-        old = signed_in("firebase-user")
-        assert (await anna.client.post("/v1/recipe-image", content=JPEG, headers=old)).status_code == 200
-        assert await pool.fetchval("SELECT user_id IS NULL FROM recipe_images WHERE owner_uid = 'firebase-user'")
         await phone().sign_in()     # another phone of the same person
-        for method, path in (("GET", "/v1/search?q=x"), ("POST", "/v1/recipe-image"), ("POST", "/v1/recipe-share"), ("DELETE", "/v1/recipe-share")):
+        for method, path in (("GET", "/v1/search?q=x"), ("POST", "/v1/recipe-image"), ("POST", "/v1/recipe-share"), ("DELETE", "/v1/recipe-share"),
+                             ("DELETE", "/v1/recipe-image"), ("DELETE", f"/v1/recipe-image/{photo['id']}"), ("DELETE", "/v1/account")):
             assert await anna.ask(method, path, 401) == {"code": "session_ended"}
+        assert await pool.fetchval("SELECT count(*) FROM recipe_images WHERE user_id = $1", uuid.UUID(anna.user)) == 1
     running(scenario)
 
 
@@ -246,77 +193,27 @@ def test_the_database_is_away(running, monkeypatch):
     running(scenario)
 
 
-@pytest.mark.parametrize("method, path, more", [
+CALLERS_ROUTES = [
+    ("GET", "/v1/search?q=x", {}), ("GET", "/v1/product?slug=zakaz:1", {}), ("GET", "/v1/barcode/1", {}), ("GET", "/v1/ai?q=x", {}),
     ("POST", "/v1/recipe-share", {"json": SHARE}), ("DELETE", "/v1/recipe-share", {}), ("POST", "/v1/recipe-image", {"content": JPEG}),
     ("POST", "/v1/recipe-image/{photo}/copy", {}), ("DELETE", "/v1/recipe-image/{photo}", {}), ("DELETE", "/v1/recipe-image", {}),
-    ("DELETE", "/v1/account", {})])
-def test_an_old_build_of_an_imported_user_changes_nothing(running, signed_in, photo_folder, monkeypatch, method, path, more):
-    erased, photo = [], "p" * 22
-    monkeypatch.setattr(main.firestore_client, "delete_user", lambda uid: erased.append(uid) or 0)
+    ("DELETE", "/v1/account", {})]
 
+
+def test_a_build_from_before_the_accounts_is_told_to_update(running, photo_folder):
+    """Its token is not a session: the same answer on every route that takes a caller, and nothing is changed."""
     async def scenario(phone, pool):
-        async with pool.acquire() as conn:
-            user = await add_imported(conn)
-        await pool.execute("INSERT INTO recipe_images (id, owner_uid, user_id, size_bytes) VALUES ($1, $2, $3, 1)", photo, f"firebase-{user}", user)
-        (photo_folder / f"{photo}.jpg").write_bytes(JPEG)
-        counts = "SELECT (SELECT count(*) FROM diary_entries), (SELECT count(*) FROM recipe_images), (SELECT count(*) FROM recipe_shares)"
-        before = await pool.fetchrow(counts)
-        answer = await phone().client.request(method, path.format(photo=photo), headers=signed_in(f"firebase-{user}"), **more)
-        assert (answer.status_code, answer.json()["error"]) == (503 if path == "/v1/account" else 409, "account_moved")
-        assert await pool.fetchrow(counts) == before and (photo_folder / f"{photo}.jpg").exists() and not erased
-    running(scenario)
-
-
-def test_an_old_build_works_beside_a_trial_copy(running, signed_in, photo_folder, monkeypatch):
-    """And its deletion takes the copy too: it promised to delete everything."""
-    erased = []
-    monkeypatch.setattr(main.firestore_client, "delete_user", lambda uid: erased.append(uid) or 0)
-
-    async def scenario(phone, pool):
-        async with pool.acquire() as conn:
-            user, other = await add_imported(conn), await add_imported(conn, "other@example.com")
-        await pool.execute("UPDATE imported_accounts SET trial = true")
-        anna, old = phone(), signed_in(f"firebase-{user}")
-        temporary = await anna.sign_in()
-        async with pool.acquire() as conn:
-            assert await link(conn, uuid.UUID(temporary["userId"]), user, lambda text, answer: True)
-        await anna.sign_in()
-        new_photo = (await anna.ask("POST", "/v1/recipe-image", 200, content=JPEG))["id"]
-
-        async def old_build(method, path, **more):
-            answer = await anna.client.request(method, path, headers=old, **more)
-            assert answer.status_code == 200, answer.text
-            return answer.json()
-        photo = (await old_build("POST", "/v1/recipe-image", content=JPEG))["id"]
-        await old_build("POST", "/v1/recipe-share", json=SHARE)
-        await pool.execute("SELECT claim_old_uploads()")
-        assert await pool.fetchval("SELECT user_id FROM recipe_images WHERE id = $1", photo) is None
-        assert await old_build("DELETE", f"/v1/recipe-image/{photo}") == {"deleted": True}
-        assert await old_build("DELETE", "/v1/recipe-share") == {"deleted": 1}
-        await old_build("POST", "/v1/recipe-image", content=JPEG)
-        assert (photo_folder / f"{new_photo}.jpg").exists()
-        assert await old_build("DELETE", "/v1/account") == {"deleted": True}
-        assert erased == [f"firebase-{user}"] and not list(photo_folder.rglob("*.jpg"))
-        assert await anna.ask("GET", "/v1/data", 410) == {"code": "account_deleted"}
-        assert [row["user_id"] for row in await pool.fetch("SELECT user_id FROM imported_accounts")] == [other]
-        assert await pool.fetchval("SELECT trial FROM deleted_accounts WHERE user_id = $1", user)   # so import.py may bring it back
-    running(scenario)
-
-
-def test_the_new_app_deletes_a_trial_copy_and_nothing_of_the_old_build(running, signed_in, photo_folder):
-    async def scenario(phone, pool):
-        async with pool.acquire() as conn:
-            user = await add_imported(conn)
-        await pool.execute("UPDATE imported_accounts SET trial = true")
         anna = phone()
-        temporary = await anna.sign_in()
-        old = await anna.client.post("/v1/recipe-image", content=JPEG, headers=signed_in(f"firebase-{user}"))
-        async with pool.acquire() as conn:
-            assert await link(conn, uuid.UUID(temporary["userId"]), user, lambda text, answer: True)
         await anna.sign_in()
-        assert (await anna.ask("DELETE", "/v1/account", 200))["deleted"]
-        assert [path.name for path in photo_folder.rglob("*.jpg")] == [f"{old.json()['id']}.jpg"]
-        assert await pool.fetchval("SELECT count(*) FROM recipe_images") == 1
+        await anna.change(inserts=WEIGHT)
+        photo = (await anna.ask("POST", "/v1/recipe-image", 200, content=JPEG))["id"]
+        await anna.ask("POST", "/v1/recipe-share", 200, json=SHARE)
+        counts = "SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM weights), (SELECT count(*) FROM recipe_images), (SELECT count(*) FROM recipe_shares)"
+        before = await pool.fetchrow(counts)
+        for method, path, more in CALLERS_ROUTES:
+            answer = await anna.client.request(method, path.format(photo=photo), headers=OLD_BUILD, **more)
+            assert (answer.status_code, answer.json()) == (426, {"code": "app_too_old", "oldest": 2}), (method, path)
+        assert await pool.fetchrow(counts) == before and [path.name for path in photo_folder.rglob("*.jpg")] == [f"{photo}.jpg"]
     running(scenario)
 
 

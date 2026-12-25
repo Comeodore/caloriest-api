@@ -81,8 +81,7 @@ def _claimed_user(token: str) -> uuid.UUID:
 
 
 def own_token(authorization: Optional[str]) -> Optional[str]:
-    """The token of the header when it is one of ours. The first characters decide: any other goes to Firebase, and the
-    other check is never tried."""
+    """The token of the header when it is a session's. The first characters decide."""
     scheme, _, token = (authorization or "").partition(" ")
     token = token.strip()
     return token if scheme.lower() == "bearer" and token.startswith(PREFIX) else None

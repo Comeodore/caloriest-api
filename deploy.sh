@@ -13,10 +13,10 @@
 # still runs: every migration works with the image before it. A rollback changes no schema.
 #
 # HOST=user@your-server is required, and DB_CONTAINER, the container of Postgres, when there is something to migrate.
-# The server needs bash, docker and curl, and in REMOTE_DIR the files .env and firebase-adc.json. This script never
-# copies or replaces them, nor images/. apple-key.p8 there is the key of Sign in with Apple; without it nobody signs in with
-# Apple, and everything else works. .env.migrate there holds MIGRATION_DATABASE_URL, the role that may change the
-# schema; without that file the migrations run as the role of the service.
+# The server needs bash, docker and curl, and in REMOTE_DIR the file .env. This script never copies or replaces it, nor
+# images/. apple-key.p8 there is the key of Sign in with Apple; without it nobody signs in with Apple, and everything else
+# works. .env.migrate there holds MIGRATION_DATABASE_URL, the role that may change the schema; without that file the
+# migrations run as the role of the service.
 set -euo pipefail
 
 SSH_PORT="${SSH_PORT:-22}"
@@ -61,11 +61,8 @@ give_running_image_a_dated_tag() {
 }
 
 check_secrets() {
-  local file
   mkdir -p "$REMOTE_DIR"
-  for file in .env firebase-adc.json; do
-    [ -s "$REMOTE_DIR/$file" ] || die "$REMOTE_DIR/$file is missing on the server"
-  done
+  [ -s "$REMOTE_DIR/.env" ] || die "$REMOTE_DIR/.env is missing on the server"
 }
 
 run_container() { # name, image, more options of docker run
@@ -74,7 +71,6 @@ run_container() { # name, image, more options of docker run
   [ ! -s "$REMOTE_DIR/apple-key.p8" ] || set -- -v "$REMOTE_DIR/apple-key.p8:/app/apple-key.p8:ro" "$@"
   docker run -d --name "$name" \
     --env-file "$REMOTE_DIR/.env" \
-    -v "$REMOTE_DIR/firebase-adc.json:/app/firebase-adc.json:ro" \
     -v "$REMOTE_DIR/images:/data/images" \
     "$@" "$image" >/dev/null
 }
@@ -199,9 +195,8 @@ release() { # tag, "built" when the image is new
   [ -z "$2" ] || update_schema "$image" "$tag"
 
   say "==> try $tag beside the running container"
-  # No emoji job, by night or after a change, in a container that is only tried. BACKFILL_COLLECTIONS is what the release before this switch reads,
-  # and a rollback tries that one here too.
-  run_container "$CONTAINER-next" "$image" -e BACKFILL_ENABLED=false -e BACKFILL_COLLECTIONS= -p 127.0.0.1::9999
+  # No emoji job, by night or after a change, in a container that is only tried.
+  run_container "$CONTAINER-next" "$image" -e BACKFILL_ENABLED=false -p 127.0.0.1::9999
   port="$(docker port "$CONTAINER-next" 9999/tcp | head -1 | sed 's/.*://')"
   if ! healthy "$CONTAINER-next" "$port"; then
     show_log "$CONTAINER-next"
@@ -292,7 +287,7 @@ deploy() {
   git archive "$commit" | tar -x -C "$CODE/code"
   rsync -az --delete -e "ssh -p $SSH_PORT" \
     --exclude '.git' --exclude '.venv' --exclude '__pycache__' \
-    --exclude '/.env*' --exclude '/firebase-adc.json' --exclude '*.pem' --exclude '*.p8' --exclude '/images' \
+    --exclude '/.env*' --exclude '*.pem' --exclude '*.p8' --exclude '/images' \
     "$CODE/code/" "$HOST:$REMOTE_DIR/" || die "the service is deployed, but the copy of its code is not up to date"
 }
 

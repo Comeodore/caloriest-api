@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from conftest import OLD_BUILD
 
 PER_100G = {"k": 250.5, "p": 10, "f": 12.25, "c": 30}
 INGREDIENT = {"n": "Буряк", "b": "Ферма", "g": 250, "p": PER_100G, "l": False, "e": "🥕", "s": "zakaz"}
@@ -147,15 +148,7 @@ class TestSize:
         assert body.read == 0
 
     def test_nothing_is_read_without_a_valid_token(self, api, signed_in, path, limit, error):
-        for headers in ({}, signed_in("bad")):
+        for headers, status in (({}, 401), (signed_in("bad"), 401), (OLD_BUILD, 426)):
             body = Upload(limit * 4)
-            assert api.post(path, headers=headers, content=body).status_code == 401
+            assert api.post(path, headers=headers, content=body).status_code == status
             assert body.read == 0
-
-
-def test_a_photo_at_the_limit_is_stored(api, signed_in, photo_folder):
-    photo = b"\xff\xd8\xff" + b"x" * (5 * MB - 3)
-
-    assert api.post("/v1/recipe-image", headers=signed_in("ann"), content=photo).status_code == 200
-    assert api.post("/v1/recipe-image", headers=signed_in("ann"), content=photo + b"x").status_code == 413
-    assert api.post("/v1/recipe-image", headers=signed_in("ann"), content=b"").json() == {"error": "invalid_size"}

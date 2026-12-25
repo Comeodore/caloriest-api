@@ -1,16 +1,10 @@
 import pytest
-from fastapi import HTTPException
 
 from app import auth
 
 
 def allowed(given, expected="s3cret"):
-    try:
-        auth.verify_request_auth(None, given, "project", expected)
-        return True
-    except HTTPException as e:
-        assert e.status_code == 401
-        return False
+    return auth.admin_token_matches(given, expected)
 
 
 def test_admin_token():

@@ -1,6 +1,7 @@
 """app.migrate against a real Postgres (test.sh starts one), and the files of migrations/ against rows the code writes."""
 import asyncio
 import os
+import uuid
 
 import asyncpg
 import pytest
@@ -259,3 +260,40 @@ def test_a_database_that_differs_is_not_adopted(drift, line):
         return await exists(conn, "schema_migrations")
 
     assert on_empty_schema(scenario) is False
+
+
+def test_what_builds_from_before_the_accounts_left_is_cleared(tmp_path):
+    """The files that drop products.unit and the old owner of photos and shares, on rows as such builds wrote them."""
+    files = read_folder(FOLDER)
+    first = next(file.version for file in files if "drop_products_unit" in file.name)
+
+    async def scenario(conn):
+        for file in files[:first - 1]:
+            (tmp_path / file.name).write_text(file.sql)
+        await run("up", DSN, tmp_path)
+        moved, new = uuid.uuid4(), uuid.uuid4()
+        await conn.execute("INSERT INTO users (id) VALUES ($1), ($2)", moved, new)
+        await conn.execute("INSERT INTO imported_accounts (user_id, firebase_uid, revision) VALUES ($1, 'old-ann', 1)", moved)
+        await conn.execute("INSERT INTO products (slug, name, is_liquid, unit) VALUES ('zakaz:1', 'Milk', true, 'ml')")
+        for name, owner_uid, user_id in (("late", "old-ann", None), ("lost", "old-bob", None), ("own", None, new)):
+            await conn.execute("INSERT INTO recipe_images (id, owner_uid, user_id, size_bytes) VALUES ($1, $2, $3, 1)", name, owner_uid, user_id)
+            await conn.execute("INSERT INTO recipe_shares (token, owner_uid, user_id, v, payload, expires_at) VALUES ($1, $2, $3, 1, '{}', now())",
+                               name, owner_uid, user_id)
+        await run("up", DSN)
+
+        owners = {"late": moved, "own": new}
+        assert {row["id"]: row["user_id"] for row in await conn.fetch("SELECT id, user_id FROM recipe_images")} == owners
+        assert {row["token"]: row["user_id"] for row in await conn.fetch("SELECT token, user_id FROM recipe_shares")} == owners
+        assert await conn.fetchval("SELECT is_liquid FROM products WHERE slug = 'zakaz:1'")
+        assert not await exists(conn, "imported_accounts")
+        assert await conn.fetch(
+            "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' "
+            "AND column_name IN ('owner_uid', 'unit', 'trial')") == []
+        for table in ("recipe_images", "recipe_shares"):
+            with pytest.raises(asyncpg.NotNullViolationError):
+                await conn.execute(f"UPDATE {table} SET user_id = NULL")
+        assert [row["id"] for row in await conn.fetch("SELECT erase_account($1) AS id", moved)] == ["late"]
+        assert [row["user_id"] for row in await conn.fetch("SELECT user_id FROM deleted_accounts")] == [moved]
+        assert await conn.fetchval("SELECT count(*) FROM recipe_images") == await conn.fetchval("SELECT count(*) FROM recipe_shares") == 1
+
+    on_empty_schema(scenario)

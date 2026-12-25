@@ -12,7 +12,6 @@ class Settings(BaseSettings):
     product_timeout_seconds: float = 8.0
     barcode_timeout_seconds: float = 20.0
     ai_timeout_seconds: float = 25.0
-    account_timeout_seconds: float = 25.0  # deleting an account; a repeat finishes what is left
     gemini_timeout_seconds: float = 60.0  # one request to Gemini, longer than any lookup: a late answer is still saved
     emoji_timeout_seconds: float = 2.0  # how long a product that Gemini found waits for its emoji; a later answer is kept
     database_timeout_seconds: float = 2.0  # one answer of the database
@@ -47,8 +46,6 @@ class Settings(BaseSettings):
     apple_key_file: str = "/app/apple-key.p8"
 
     admin_token: str = ""
-    moved_uids: str = ""  # Firebase uids whose accounts move to the new server, from before the last export on
-    firebase_project_id: str = "caloriest-febf1"
     # The emoji job, each night and after a change of a phone; deploy.sh turns it off in the container it only tries.
     backfill_enabled: bool = True
     backfill_gemini_model: str = ""

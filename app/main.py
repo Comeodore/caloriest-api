@@ -3,11 +3,11 @@ import json
 import logging
 import re
 import secrets
-import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple, Optional, Tuple
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import asyncpg
@@ -17,12 +17,11 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from starlette.requests import ClientDisconnect
 
 from app.apple_client import AppleHttp, apple_from
-from app.auth import admin_token_matches, verify_bearer, verify_bearer_session, verify_request_auth
+from app.auth import admin_token_matches
 from app.backfill import EmojiBackfiller
 from app.config import get_settings
-from app.db import Database, DatabaseUnavailable, Owner
+from app.db import Database, DatabaseUnavailable
 from app.emoji import Picker
-from app.firestore_client import FirestoreClient
 from app.gemini import GeminiClient
 from app.images import JPEG_MAGIC, MEDIA_TYPES, ImageStore
 from app.lookup import Lookup, for_contract
@@ -38,9 +37,7 @@ from app.zakaz import ZakazClient
 
 SHARE_TTL_DAYS = 30
 NEW_CONTRACT = re.compile(r"[2-9]|[1-9][0-9]{1,3}")
-RECENT_SIGN_IN_SECONDS = 10 * 60
 MAX_SIGN_IN_BYTES = 64 * 1024
-REAUTH_REQUIRED = "reauth_required"
 RECIPE_IMAGE_ID = re.compile(r"[A-Za-z0-9_-]{16,64}")
 APPLE_APP_SITE_ASSOCIATION = {
     "applinks": {
@@ -85,7 +82,6 @@ emoji_gemini = (
 )
 picker = Picker(db, emoji_gemini)
 lookup = Lookup(settings, db, zakaz, silpo, varus, off, gemini, picker)
-firestore_client = FirestoreClient(settings.firebase_project_id)
 backfiller = EmojiBackfiller(
     server,
     picker,
@@ -147,7 +143,6 @@ async def lifespan(app: FastAPI):
     server.pool = await connect(settings.database_url)
     images.prepare()
     photos.prepare()
-    firestore_client.connect()
     tasks = [asyncio.create_task(_emoji_scheduler())]
     if settings.backfill_enabled:
         server.food_changed = backfiller.changed
@@ -179,8 +174,7 @@ app = FastAPI(
 
 @app.exception_handler(401)
 async def unauthorized(request: Request, refused: HTTPException) -> JSONResponse:
-    error = refused.detail if refused.detail == REAUTH_REQUIRED else "unauthorized"
-    return JSONResponse({"error": error, "detail": refused.detail}, status_code=401)
+    return JSONResponse({"error": "unauthorized", "detail": refused.detail}, status_code=401)
 
 
 @app.exception_handler(ClientDisconnect)
@@ -197,7 +191,7 @@ async def unavailable(request: Request, outage: DatabaseUnavailable) -> JSONResp
 
 @app.exception_handler(Refused)
 async def refused_session(request: Request, answer: Refused) -> JSONResponse:
-    """What a session of ours hears, on every route. The answers to a Firebase token stay as installed apps read them."""
+    """What a session hears, on every route."""
     return JSONResponse(answer.body, answer.status)
 
 
@@ -209,55 +203,37 @@ async def current_session(token: str) -> Session:
         raise Refused(503, "unavailable") from None
 
 
-# The check of a Firebase token can download Google's keys, so it runs in a thread.
+def session_token_of(authorization: Optional[str], missing: str) -> str:
+    """The session token of the header. Any other bearer token is of a build of the app from before December 2026, which
+    signed in elsewhere: it hears on every route what an old contract hears from the sync, update the app."""
+    if token := own_token(authorization):
+        return token
+    scheme, _, other = (authorization or "").partition(" ")
+    if scheme.lower() == "bearer" and other.strip():
+        raise Refused(426, "app_too_old", oldest=OLDEST)
+    raise HTTPException(status_code=401, detail=missing)
 
 
 async def require_auth(
     authorization: Optional[str] = Header(None),
     x_admin_token: Optional[str] = Header(None),
 ) -> None:
-    if own_token(authorization) and not admin_token_matches(x_admin_token, settings.admin_token):
-        await current_session(own_token(authorization))
-        return
-    await asyncio.to_thread(
-        verify_request_auth, authorization, x_admin_token, settings.firebase_project_id, settings.admin_token
-    )
+    if not admin_token_matches(x_admin_token, settings.admin_token):
+        await current_session(session_token_of(authorization, "unauthorized"))
 
 
-class AccountMoved(Exception):
-    """An old build of the app, and a user whose data was imported from Firebase."""
-
-
-@app.exception_handler(AccountMoved)
-async def account_moved(request: Request, moved: AccountMoved) -> JSONResponse:
-    return JSONResponse({"error": "account_moved", "detail": "this account has moved, update the app"}, status_code=409)
-
-
-async def has_moved(uid: str) -> bool:
-    """Named in MOVED_UIDS, which is set before the last export: from then on the export is the truth. Or imported."""
-    return uid in settings.moved_uids.replace(",", " ").split() or await db.has_moved(uid)
+async def caller_token(authorization: Optional[str] = Header(None)) -> str:
+    return session_token_of(authorization, "missing_token")
 
 
 class Writer(NamedTuple):
-    owner: Owner
-    token: Optional[str] = None  # of a session of ours; None for an old build with a Firebase token
+    user_id: UUID
+    token: str
 
 
-async def current_writer(authorization: Optional[str] = Header(None)) -> Writer:
+async def current_writer(token: str = Depends(caller_token)) -> Writer:
     """For every route that changes something of the caller."""
-    if token := own_token(authorization):
-        return Writer((await current_session(token)).user_id, token)
-    uid = await asyncio.to_thread(verify_bearer, authorization, settings.firebase_project_id)
-    if await has_moved(uid):
-        raise AccountMoved
-    return Writer(uid)
-
-
-def user_signed_in_recently(authorization: Optional[str]) -> str:
-    uid, signed_in_at = verify_bearer_session(authorization, settings.firebase_project_id)
-    if time.time() - signed_in_at > RECENT_SIGN_IN_SECONDS:
-        raise HTTPException(status_code=401, detail=REAUTH_REQUIRED)
-    return uid
+    return Writer((await current_session(token)).user_id, token)
 
 
 def require_admin(x_admin_token: Optional[str] = Header(None)) -> None:
@@ -383,7 +359,7 @@ async def create_recipe_share(request: Request, writer: Writer = Depends(current
         return JSONResponse({"error": "unsupported_version"}, status_code=400)
     token = secrets.token_urlsafe(16)
     expires_at = datetime.now(timezone.utc) + timedelta(days=SHARE_TTL_DAYS)
-    await db.create_share(token, writer.owner, share.v, json.dumps({"v": share.v, "d": share.d}), expires_at)
+    await db.create_share(token, writer.user_id, share.v, json.dumps({"v": share.v, "d": share.d}), expires_at)
     logger.info(f"📤 recipe-share created dishes={len(share.d)} bytes={len(data)}")
     return {"token": token}
 
@@ -403,38 +379,21 @@ async def get_recipe_share(token: str):
 
 @app.delete("/v1/recipe-share")
 async def delete_owned_recipe_shares(writer: Writer = Depends(current_writer)):
-    deleted = await db.delete_shares_for_owner(writer.owner)
+    deleted = await db.delete_shares_for_owner(writer.user_id)
     logger.info(f"🗑️ recipe-shares purged count={deleted}")
     return {"deleted": deleted}
 
 
 async def _add_recipe_image(writer: Writer, data: bytes, how: str):
     """Keeps the photo as one more of the user's, within the quota."""
-    count = await db.count_recipe_images_for_owner(writer.owner)
+    count = await db.count_recipe_images_for_owner(writer.user_id)
     if count >= settings.recipe_image_max_per_user:
         return JSONResponse({"error": "image_quota_exceeded"}, status_code=429)
-    if writer.token:
-        status, answer = await server.add_photo(writer.token, data)
-        if status != 200:
-            return JSONResponse(answer, status)
-        image_id = answer["id"]
-    else:
-        image_id = secrets.token_urlsafe(16)
-        await photos.write(image_id, data)
-        try:
-            await db.create_recipe_image(image_id, writer.owner, len(data))
-        except Exception:
-            await photos.remove([image_id])
-            raise
+    status, answer = await server.add_photo(writer.token, data)
+    if status != 200:
+        return JSONResponse(answer, status)
     logger.info(f"📷 recipe-image {how} bytes={len(data)}")
-    return {"id": image_id, "url": f"{settings.public_base_url}/v1/recipe-image/{image_id}"}
-
-
-async def _delete_recipe_images_of(owner: Owner) -> int:
-    """The rows go first: the database refuses a photo that a recipe still shows, and then no file may be gone."""
-    ids = await db.delete_recipe_images_of_owner(owner)
-    await photos.remove(ids)
-    return len(ids)
+    return {"id": answer["id"], "url": f"{settings.public_base_url}/v1/recipe-image/{answer['id']}"}
 
 
 async def _recipe_image_path(image_id: str) -> Optional[Path]:
@@ -477,52 +436,27 @@ async def recipe_image(image_id: str):
 
 @app.delete("/v1/recipe-image/{image_id}")
 async def delete_recipe_image(image_id: str, writer: Writer = Depends(current_writer)):
-    if writer.token:
-        return _answer(await server.delete_photo(writer.token, image_id))
-    if not RECIPE_IMAGE_ID.fullmatch(image_id):
-        return JSONResponse({"error": "invalid_id"}, status_code=400)
-    deleted = await db.delete_recipe_image(image_id, writer.owner)
-    if deleted:
-        await photos.remove([image_id])
-        logger.info("🗑️ recipe-image deleted")
-    return {"deleted": deleted}
+    return _answer(await server.delete_photo(writer.token, image_id))
 
 
 @app.delete("/v1/recipe-image")
 async def delete_owned_recipe_images(writer: Writer = Depends(current_writer)):
+    """The rows go first: the database refuses a photo that a recipe still shows, and then no file may be gone."""
     try:
-        deleted = await _delete_recipe_images_of(writer.owner)
+        ids = await db.delete_recipe_images_of_owner(writer.user_id)
     except asyncpg.ForeignKeyViolationError:
         raise Refused(409, "photo_in_use") from None
-    logger.info(f"🗑️ recipe-images purged count={deleted}")
-    return {"deleted": deleted}
+    await photos.remove(ids)
+    logger.info(f"🗑️ recipe-images purged count={len(ids)}")
+    return {"deleted": len(ids)}
 
 
 @app.delete("/v1/account")
-async def delete_account(authorization: Optional[str] = Header(None)):
-    """An account of ours, or everything of a Firebase user but the sign-in itself, which the old app deletes last. Safe to
-    repeat."""
-    if token := own_token(authorization):
-        return _answer(await server.delete_account(token))
-    uid = await asyncio.to_thread(user_signed_in_recently, authorization)
-    try:
-        async with asyncio.timeout(settings.account_timeout_seconds):
-            if await has_moved(uid):
-                # 503 and not 409: the installed app takes every answer but 200 and 503 for "this server cannot do it",
-                # erases the account in Firestore by itself and removes the sign-in.
-                return JSONResponse({"error": "account_moved", "detail": "this account has moved, update the app"}, status_code=503)
-            documents = await asyncio.to_thread(firestore_client.delete_user, uid)
-            await photos.remove(await db.erase_trial_copy(uid))
-            images_deleted = await _delete_recipe_images_of(uid)
-            shares = await db.delete_shares_for_owner(uid)
-    except Exception as e:
-        logger.warning(f"⚠️ account deletion incomplete: {type(e).__name__}")  # its text can name the user
-        return JSONResponse({"error": "deletion_incomplete"}, status_code=503)
-    logger.info(f"🗑️ account deleted documents={documents} photos={images_deleted} shares={shares}")
-    return {"deleted": True}
+async def delete_account(token: str = Depends(caller_token)):
+    return _answer(await server.delete_account(token))
 
 
-# -- the accounts and the sync of the new app. The answers are those of app/sync.py, `code` and not `error`. -------------
+# -- the accounts and the sync. The answers are those of app/sync.py, `code` and not `error`. ---------------------------
 
 
 def _answer(answer: Tuple[int, dict]) -> Response:

@@ -1,7 +1,7 @@
 import asyncio
 import json
 import os
-import time
+import uuid
 from datetime import datetime, timezone
 
 os.environ["DATABASE_URL"] = "postgresql://unused.invalid/none"
@@ -11,12 +11,15 @@ os.environ["GEMINI_API_KEY"] = ""
 import httpx
 import pytest
 
-from accounts import fake, in_database, template  # noqa: F401
+from accounts import database, fake, in_database, service_pool, template  # noqa: F401
 from app import main
-from app.db import DatabaseUnavailable
+from app.db import Database, DatabaseUnavailable
 from app.photos import Photos
+from app.sessions import Refused, Session, new_token
 
 ADMIN = {"X-Admin-Token": "test-admin"}
+# A token of a build of the app from before the accounts lived here: not one of ours, and never looked at.
+OLD_BUILD = {"Authorization": "Bearer eyJhbGciOiJSUzI1NiJ9.e30.c2ln"}
 
 
 class Upstreams:
@@ -68,7 +71,7 @@ class FakeDatabase:
         self.shares = {}
         self.recipe_images = {}
         self.emoji_picks = {}
-        self.moved = set()
+        self.sessions = {}
 
     def _check(self):
         if self.down:
@@ -126,10 +129,10 @@ class FakeDatabase:
         self._check()
         self.emoji_picks[question_key] = {"emoji": emoji, "prompt_version": prompt_version}
 
-    async def create_share(self, token, owner_uid, v, payload_json, expires_at):
+    async def create_share(self, token, user_id, v, payload_json, expires_at):
         self._check()
         self.shares[token] = {
-            "token": token, "owner_uid": owner_uid, "v": v, "payload": payload_json, "expires_at": expires_at,
+            "token": token, "user_id": user_id, "v": v, "payload": payload_json, "expires_at": expires_at,
         }
 
     async def get_share(self, token):
@@ -137,35 +140,24 @@ class FakeDatabase:
         row = self.shares.get(token)
         return row and {field: row[field] for field in ("token", "v", "payload", "expires_at")}
 
-    async def delete_shares_for_owner(self, owner_uid):
+    async def delete_shares_for_owner(self, user_id):
         self._check()
-        mine = [t for t, s in self.shares.items() if s["owner_uid"] == owner_uid]
+        mine = [t for t, s in self.shares.items() if s["user_id"] == user_id]
         for token in mine:
             del self.shares[token]
         return len(mine)
-
-    async def create_recipe_image(self, image_id, owner_uid, size_bytes):
-        self._check()
-        self.recipe_images[image_id] = {"owner_uid": owner_uid, "size_bytes": size_bytes}
 
     async def recipe_image_exists(self, image_id):
         self._check()
         return image_id in self.recipe_images
 
-    async def count_recipe_images_for_owner(self, owner_uid):
+    async def count_recipe_images_for_owner(self, user_id):
         self._check()
-        return sum(1 for i in self.recipe_images.values() if i["owner_uid"] == owner_uid)
+        return sum(1 for i in self.recipe_images.values() if i["user_id"] == user_id)
 
-    async def delete_recipe_image(self, image_id, owner_uid):
+    async def delete_recipe_images_of_owner(self, user_id):
         self._check()
-        if self.recipe_images.get(image_id, {}).get("owner_uid") != owner_uid:
-            return False
-        del self.recipe_images[image_id]
-        return True
-
-    async def delete_recipe_images_of_owner(self, owner_uid):
-        self._check()
-        mine = [i for i, row in self.recipe_images.items() if row["owner_uid"] == owner_uid]
+        mine = [i for i, row in self.recipe_images.items() if row["user_id"] == user_id]
         for image_id in mine:
             del self.recipe_images[image_id]
         return mine
@@ -174,13 +166,11 @@ class FakeDatabase:
         self._check()
         return set(self.recipe_images)
 
-    async def erase_trial_copy(self, uid):
+    async def session(self, token):
         self._check()
-        return []
-
-    async def has_moved(self, uid):
-        self._check()
-        return uid in self.moved
+        if token not in self.sessions:
+            raise Refused(401, "invalid_token")
+        return self.sessions[token]
 
 
 class FakeGemini:
@@ -313,6 +303,56 @@ def photo_folder(tmp_path, monkeypatch):
     return tmp_path
 
 
+class Phone:
+    """One signed-in person."""
+
+    def __init__(self, client, fake, person):
+        self.client, self.fake, self.person = client, fake, person
+        self.headers = {"X-Caloriest-Contract": "2"}
+
+    def sheet(self, person=None):
+        return dict(zip(("identityToken", "code", "nonce"), self.fake.sheet(person or self.person)))
+
+    async def ask(self, method, path, status, **more):
+        answer = await self.client.request(method, path, headers={**self.headers, **more.pop("headers", {})}, **more)
+        assert answer.status_code == status, (method, path, answer.status_code, answer.text[:300])
+        return answer.json() if answer.content else None
+
+    async def sign_in(self, **more):
+        answer = await self.ask("POST", "/v1/session", 200, json={**self.sheet(), "localUser": None, **more})
+        self.user, self.token = answer["userId"], answer["token"]
+        self.headers["Authorization"] = f"Bearer {self.token}"
+        self.epoch = (await self.ask("GET", "/v1/data", 200))["epoch"]
+        return answer
+
+    async def change(self, status=200, base=0, **parts):
+        body = {"id": str(uuid.uuid4()), "epoch": self.epoch, "baseRevision": base, **parts}
+        return await self.ask("POST", "/v1/changes", status, json=body)
+
+
+@pytest.fixture
+def running(in_database, fake, photo_folder, upstreams, gemini, monkeypatch):
+    """Runs `scenario(phone, pool)` against the service on a database of its own; `phone("anna")` is a person."""
+
+    def run(scenario):
+        async def go(pool):
+            url = database(await pool.fetchval("SELECT current_database()"))
+            db = Database(f"{url}?role=caloriest_api", 5)
+            await db.connect()
+            for owner in (main, main.lookup, main.picker):
+                monkeypatch.setattr(owner, "db", db)
+            monkeypatch.setattr(main.server, "pool", await service_pool(url, min_size=1, max_size=4))
+            monkeypatch.setattr(main.server, "apple", fake.service())
+            transport = httpx.ASGITransport(app=main.app, raise_app_exceptions=False)
+            async with httpx.AsyncClient(transport=transport, base_url="http://api.test") as client:
+                await scenario(lambda person="anna": Phone(client, fake, person), pool)
+            await main.server.pool.close()
+            await db.close()
+        in_database(go)
+
+    return run
+
+
 @pytest.fixture
 def limits(monkeypatch):
     """Shortens the time limits: `limits(source=0.1, search=0.3)`, in seconds."""
@@ -328,19 +368,18 @@ def limits(monkeypatch):
 
 
 @pytest.fixture
-def signed_in(monkeypatch):
-    """Accepts `Bearer <uid>` as that user, without Firebase: `signed_in("ann", seconds_ago=60)`."""
-    from firebase_admin import auth as fb_auth
+def signed_in(db):
+    """The headers of a session of that person in the fake database: `signed_in("ann")`. `signed_in("bad")` has the
+    form of a session token and belongs to nobody."""
 
-    def verify(token, *args, **kwargs):
-        if token == "bad":
-            raise ValueError("invalid token")
-        uid, _, seconds_ago = token.partition(";")
-        return {"uid": uid, "auth_time": int(time.time() - float(seconds_ago or 0))}
+    def headers(name):
+        user = uuid.uuid5(uuid.NAMESPACE_DNS, name)
+        token = new_token(user, "a" * 43)
+        if name != "bad":
+            db.sessions[token] = Session(user, 0)
+        return {"Authorization": f"Bearer {token}"}
 
-    monkeypatch.setattr("app.auth._ensure_app", lambda project_id: None)
-    monkeypatch.setattr(fb_auth, "verify_id_token", verify)
-    return lambda uid, seconds_ago=0: {"Authorization": f"Bearer {uid};{seconds_ago}" if seconds_ago else f"Bearer {uid}"}
+    return headers
 
 
 def zakaz_product(ean, title, kcal=None, protein=None, fat=None, carbs=None, brand=None, **extra):

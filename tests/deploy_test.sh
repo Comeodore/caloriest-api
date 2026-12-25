@@ -56,11 +56,10 @@ STUB
 chmod +x "$WORK/bin/ssh" "$WORK/bin/rsync"
 export PATH="$WORK/bin:$PATH"
 
-printf 'ADMIN_TOKEN=%s\nBACKFILL_COLLECTIONS=foods\nDATABASE_URL=postgresql://role:%s@db.invalid:5432/food?a=b/c\n' "$SECRET" "$SECRET" >"$SERVER/.env"
-echo '{"key": "adc"}' >"$SERVER/firebase-adc.json"
+printf 'ADMIN_TOKEN=%s\nDATABASE_URL=postgresql://role:%s@db.invalid:5432/food?a=b/c\n' "$SECRET" "$SECRET" >"$SERVER/.env"
 echo photo >"$SERVER/images/photo.jpg"
 export DB_CONTAINER="$NAME-db" BACKUP_DIR="$WORK/server/backups"
-secrets() { (cd "$SERVER" && ls -li .env firebase-adc.json images/photo.jpg && cksum .env firebase-adc.json images/photo.jpg); }
+secrets() { (cd "$SERVER" && ls -li .env images/photo.jpg && cksum .env images/photo.jpg); }
 SECRETS_BEFORE="$(secrets)"
 
 printf 'FROM busybox:1.37\nLABEL %s=1\nSTOPSIGNAL SIGKILL\nWORKDIR /app\n' "$NAME" | docker build -q -t "$NAME-base" - >/dev/null
@@ -77,8 +76,8 @@ echo "stub $(cat version) starts with token $ADMIN_TOKEN"
 [ "$(cat mode)" != crash ] || exit 1
 mkdir -p /www
 case "$(cat mode)" in
-  good) [ ! -s /app/firebase-adc.json ] || [ ! -s /data/images/photo.jpg ] || cp version /www/healthz ;;
-  good-beside) [ "${BACKFILL_ENABLED-unset}${BACKFILL_COLLECTIONS-unset}" != "false" ] || cp version /www/healthz ;;
+  good) [ ! -s /data/images/photo.jpg ] || cp version /www/healthz ;;
+  good-beside) [ "${BACKFILL_ENABLED-unset}" != "false" ] || cp version /www/healthz ;;
 esac
 exec httpd -f -p 9999 -h /www
 STUB

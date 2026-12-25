@@ -1,11 +1,11 @@
--- ONE RELEASE AFTER THE IMPORT. Move it into migrations/ when no running image writes owner_uid any more, and none that
--- does will be started again. It ends the import: imported_accounts goes, and import.py refuses to run after it.
--- First take the photos of the accounts that were not kept, because their files have to be deleted too:
---     SELECT claim_old_uploads(); SELECT id FROM recipe_images WHERE user_id IS NULL;
+-- Photos and shares belong to accounts and to nobody else: the owner that builds from before the accounts wrote
+-- (owner_uid) goes, and with it the list of the accounts that were moved here. Works with the previous image, for every
+-- caller with a session.
 
 LOCK TABLE recipe_images, recipe_shares IN ACCESS EXCLUSIVE MODE;
--- Once more: a photo uploaded through the old backend during the switch has only its old owner.
+-- Once more: what such a build uploaded after the move has only its old owner.
 SELECT claim_old_uploads();
+-- What is left belongs to nobody who moved. The nightly sweep sets the files of these photos aside.
 DELETE FROM recipe_images WHERE user_id IS NULL;
 DELETE FROM recipe_shares WHERE user_id IS NULL;
 
@@ -25,3 +25,5 @@ BEGIN
 END $$;
 DROP FUNCTION claim_old_uploads();
 DROP TABLE imported_accounts;
+-- Said that a deleted account was a copy to try the app with, which the move could bring back.
+ALTER TABLE deleted_accounts DROP COLUMN trial;

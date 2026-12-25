@@ -37,7 +37,6 @@ SIGN_IN = {"/v1/session", "/v1/session/confirm"}
 
 sync.LIMITS |= {"lock_timeout": "300ms", "role": "caloriest_api"}
 main.server.apple = TrustingApple()
-main.firestore_client.connect = lambda: None  # tests never reach the network
 operator: asyncpg.Pool  # with all rights
 locks = set()
 

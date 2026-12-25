@@ -12,7 +12,6 @@ from conftest import FakeGemini, as_json
 from test_answers import food, recipe
 from test_backfill import Gemini, emoji_job, product
 from test_gemini_call import client, google  # noqa: F401
-from test_new_app import running  # noqa: F401
 
 # Unicode's group Food & Drink without its dishware (🍴 🍽 🥄 🥢 🔪 🏺), typed from the code charts up to Unicode 15.0, whose
 # last food is U+1FADB. The jar 🫙 is of that block too.

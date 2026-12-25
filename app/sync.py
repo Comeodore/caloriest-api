@@ -108,7 +108,7 @@ def answered(method):
     return call
 
 
-# The same limits that ops/firebase-exit/roles.sql gives to the role of the service, also before that file ran.
+# The same limits that ops/roles.sql gives to the role of the service, also before that file ran.
 LIMITS = {"statement_timeout": "5s", "lock_timeout": "2s", "idle_in_transaction_session_timeout": "10s"}
 
 

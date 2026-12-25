@@ -1,4 +1,4 @@
-"""The operator's command: gives an imported account the Apple identity of an account made a moment ago.
+"""The operator's command: gives an account that nobody can sign in to the Apple identity of an account made a moment ago.
 
     DATABASE_URL=... python link.py list
     DATABASE_URL=... python link.py link   --target <id> [--source <id or account code>]
@@ -8,9 +8,7 @@ As caloriest_migrator. The address comes from the environment, so it is not in t
 A backup that is older than the link does not know it: after such a restore the person signs in and this runs again.
 What the phone of the new account has not sent yet is not lost: it takes it along when it signs in again.
 
-users.revision is not raised: no synced row changes. So the import may still be repeated with a newer export after the
-link, until the first change of the phone, and the phone downloads what it brought. `unlink` counts such an import as a
-change since the link.
+users.revision is not raised: no synced row changes.
 """
 import argparse
 import asyncio
@@ -53,11 +51,11 @@ def account_code(user_id: uuid.UUID) -> str:
 
 
 async def _owned_tables(conn) -> list[tuple[str, str]]:
-    """From the database itself, so a table added later is counted too. imported_accounts is bookkeeping, not data."""
+    """From the database itself, so a table added later is counted too."""
     return [(row["table"], row["column"]) for row in await conn.fetch(
         """SELECT c.conrelid::regclass::text AS table, quote_ident(a.attname) AS column
            FROM pg_constraint c JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
-           WHERE c.contype = 'f' AND c.confrelid = 'users'::regclass AND c.conrelid::regclass::text NOT IN ('sessions', 'imported_accounts')
+           WHERE c.contype = 'f' AND c.confrelid = 'users'::regclass AND c.conrelid::regclass::text <> 'sessions'
            ORDER BY 1""")]
 
 
@@ -83,7 +81,7 @@ async def fresh_accounts(conn) -> list[Account]:
     return [found for row in ids if (found := await account(conn, row["id"])).fresh]
 
 
-async def imported_accounts(conn) -> list[Account]:
+async def accounts_without_sign_in(conn) -> list[Account]:
     ids = await conn.fetch("SELECT id FROM users WHERE apple_sub IS NULL ORDER BY created_at")
     return [await account(conn, row["id"]) for row in ids]
 
@@ -111,9 +109,9 @@ async def _checked(conn, source_id: uuid.UUID, target_id: uuid.UUID) -> tuple[Ac
     if target.linked:
         raise LinkRefused("the target already has an Apple identity: unlink it first")
     if not target.rows:
-        raise LinkRefused("the target holds no data: is it the imported account?")
+        raise LinkRefused("the target holds no data: is it the right account?")
     if not source.linked:
-        raise LinkRefused("the source has no Apple identity: it is an imported account")
+        raise LinkRefused("the source has no Apple identity: nobody signed in to it")
     if source.rows or source.revision:
         raise LinkRefused(f"the source was used and holds data {source.rows}: the person deletes that account in "
                           "the app, signs in again and stops at the first screen")
@@ -134,7 +132,7 @@ async def _describe(conn, source: Account, target: Account) -> str:
         f"  created         {source.created_at:%Y-%m-%d %H:%M:%S %Z}",
         f"  last sign-in    {source.signed_in_at:%Y-%m-%d %H:%M:%S %Z}" if source.signed_in_at else
         "  last sign-in    signed out",
-        "The imported account, which gets the sign-in:",
+        "The account that gets the sign-in:",
         f"  id              {target.id}",
         f"  e-mail          {target.email or 'none'}",
         f"  holds           {', '.join(f'{table} {count}' for table, count in target.rows.items())}",
@@ -199,7 +197,7 @@ async def _unlinkable(conn, target_id: uuid.UUID, accept_changes: bool) -> tuple
     changes = target.revision - at_link
     if changes and not accept_changes:
         raise LinkRefused(f"{changes} change(s) were written since the link and unlinking does not undo them: "
-                          "compare with the export, then repeat with --accept-changes")
+                          "repeat with --accept-changes")
     return target, changes
 
 
@@ -217,9 +215,9 @@ async def main(arguments: argparse.Namespace) -> int:
     conn = await asyncpg.connect(os.environ["DATABASE_URL"])
     try:
         if arguments.command == "list":
-            for title, accounts in (("fresh", await fresh_accounts(conn)), ("imported", await imported_accounts(conn))):
+            for title, accounts in (("fresh", await fresh_accounts(conn)), ("no sign-in", await accounts_without_sign_in(conn))):
                 for one in accounts:
-                    print(f"{title:9} {one.id} {account_code(one.id)} {one.email or '-'} "
+                    print(f"{title:10} {one.id} {account_code(one.id)} {one.email or '-'} "
                           f"created {one.created_at:%Y-%m-%d %H:%M} {one.rows}")
             return 0
         if arguments.command == "link":

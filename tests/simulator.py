@@ -31,7 +31,7 @@ from link import LinkRefused
 TODAY = date(2026, 12, 23)
 PEOPLE = ["anna", "boris", "clara"]
 STORED = ["users", "sessions", "applied_changes", "recipe_images", "profiles", "daily_targets", "weights", "foods",
-          "recipes", "recipe_ingredients", "diary_entries", "account_links", "imported_accounts", "deleted_accounts"]
+          "recipes", "recipe_ingredients", "diary_entries", "account_links", "deleted_accounts"]
 
 BAD_VALUES = [("diaryEntries", "grams", 0), ("foods", "kcalPer100", -1.0), ("weights", "kg", 900.0), ("recipes", "name", ""),
               ("foods", "name", "x\0y"), ("dailyTargets", "firstDay", "2199-01-01"), ("profiles", "heightCm", 12.345)]
@@ -641,7 +641,6 @@ class World:
     async def import_again(self, db, target):
         async with db.transaction():
             await db.execute("INSERT INTO users (id) VALUES ($1)", uuid.UUID(target))
-            await db.execute("INSERT INTO imported_accounts (user_id, firebase_uid, revision) VALUES ($1::uuid, $1::text, 1)", target)
             body = json.loads(json.dumps(self.truth.imports[target]), parse_float=Decimal)
             await self.server._apply(db, uuid.UUID(target), body, OLDEST)
             await self.server.raise_revision(db, uuid.UUID(target))

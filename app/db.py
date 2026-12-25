@@ -2,7 +2,7 @@ import asyncio
 import logging
 import uuid
 from contextlib import asynccontextmanager
-from typing import AsyncIterator, Optional, Union
+from typing import AsyncIterator, Optional
 
 import asyncpg
 
@@ -19,13 +19,6 @@ _OUTAGE = (
     asyncpg.InsufficientResourcesError,
     asyncpg.LockNotAvailableError,
 )
-
-
-Owner = Union[str, uuid.UUID]  # the Firebase uid of an old build, or the id of an account
-
-
-def _owner_column(owner: Owner) -> str:
-    return "user_id" if isinstance(owner, uuid.UUID) else "owner_uid"
 
 
 class DatabaseUnavailable(Exception):
@@ -208,14 +201,11 @@ class Database:
             with_bc = await conn.fetchval("SELECT count(*) FROM products WHERE barcode IS NOT NULL")
             return {"products": total, "with_barcode": with_bc}
 
-    async def create_share(self, token: str, owner: Owner, v: int, payload_json: str, expires_at) -> None:
+    async def create_share(self, token: str, user_id: uuid.UUID, v: int, payload_json: str, expires_at) -> None:
         async with self._connection() as conn:
             await conn.execute(
-                f"""
-                INSERT INTO recipe_shares (token, {_owner_column(owner)}, v, payload, expires_at)
-                VALUES ($1, $2, $3, $4::jsonb, $5)
-                """,
-                token, owner, v, payload_json, expires_at,
+                "INSERT INTO recipe_shares (token, user_id, v, payload, expires_at) VALUES ($1, $2, $3, $4::jsonb, $5)",
+                token, user_id, v, payload_json, expires_at,
             )
 
     async def get_share(self, token: str) -> Optional[dict]:
@@ -226,9 +216,9 @@ class Database:
             )
             return dict(row) if row else None
 
-    async def delete_shares_for_owner(self, owner: Owner) -> int:
+    async def delete_shares_for_owner(self, user_id: uuid.UUID) -> int:
         async with self._connection() as conn:
-            result = await conn.execute(f"DELETE FROM recipe_shares WHERE {_owner_column(owner)} = $1", owner)
+            result = await conn.execute("DELETE FROM recipe_shares WHERE user_id = $1", user_id)
             return int(result.split()[-1]) if result else 0
 
     async def delete_expired_shares(self) -> int:
@@ -236,33 +226,18 @@ class Database:
             result = await conn.execute("DELETE FROM recipe_shares WHERE expires_at < now()")
             return int(result.split()[-1]) if result else 0
 
-    async def create_recipe_image(self, image_id: str, owner_uid: str, size_bytes: int) -> None:
-        async with self._connection() as conn:
-            await conn.execute(
-                "INSERT INTO recipe_images (id, owner_uid, size_bytes) VALUES ($1, $2, $3)",
-                image_id, owner_uid, size_bytes,
-            )
-
     async def recipe_image_exists(self, image_id: str) -> bool:
         async with self._connection() as conn:
             return await conn.fetchval("SELECT true FROM recipe_images WHERE id = $1", image_id) or False
 
-    async def count_recipe_images_for_owner(self, owner: Owner) -> int:
+    async def count_recipe_images_for_owner(self, user_id: uuid.UUID) -> int:
         async with self._connection() as conn:
-            return await conn.fetchval(f"SELECT count(*) FROM recipe_images WHERE {_owner_column(owner)} = $1", owner)
+            return await conn.fetchval("SELECT count(*) FROM recipe_images WHERE user_id = $1", user_id)
 
-    async def delete_recipe_image(self, image_id: str, owner_uid: str) -> bool:
-        async with self._connection() as conn:
-            result = await conn.execute(
-                "DELETE FROM recipe_images WHERE id = $1 AND owner_uid = $2",
-                image_id, owner_uid,
-            )
-            return bool(result) and int(result.split()[-1]) > 0
-
-    async def delete_recipe_images_of_owner(self, owner: Owner) -> list[str]:
+    async def delete_recipe_images_of_owner(self, user_id: uuid.UUID) -> list[str]:
         """The ids of the photos whose rows are gone. All of them or, when one is still shown somewhere, none."""
         async with self._connection() as conn:
-            rows = await conn.fetch(f"DELETE FROM recipe_images WHERE {_owner_column(owner)} = $1 RETURNING id", owner)
+            rows = await conn.fetch("DELETE FROM recipe_images WHERE user_id = $1 RETURNING id", user_id)
             return [row["id"] for row in rows]
 
     async def recipe_image_ids(self) -> set[str]:
@@ -273,16 +248,3 @@ class Database:
         """Who is behind a token of ours, for the routes that are not part of the sync."""
         async with self._connection() as conn:
             return await authenticate(conn, token)
-
-    async def has_moved(self, uid: str) -> bool:
-        """The data of this user is in Postgres since the import, and only the new app may change it. A trial copy moves nobody."""
-        async with self._connection() as conn:
-            return await conn.fetchval("SELECT EXISTS (SELECT FROM imported_accounts WHERE firebase_uid = $1 AND NOT trial)", uid)
-
-    async def erase_trial_copy(self, uid: str) -> list[str]:
-        """The ids of its photos, whose rows are gone with it."""
-        async with self._connection() as conn:
-            rows = await conn.fetch(
-                "SELECT erase_account(user_id) AS id FROM imported_accounts WHERE firebase_uid = $1 AND trial", uid
-            )
-            return [row["id"] for row in rows]

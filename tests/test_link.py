@@ -8,7 +8,7 @@ from accounts import Files, add_food, add_imported, database, delete_account, st
 from app.sessions import authenticate, lock_session
 from test_sessions import refused
 
-import link as command  # ops/firebase-exit, which accounts.py put on the path
+import link as command  # of ops/, which accounts.py put on the path
 from link import LinkRefused, account_code, choose_source, link, unlink
 
 
@@ -78,7 +78,6 @@ def test_refusals(in_database, fake):
             old, other = await add_imported(conn), await add_imported(conn, "other@example.com")
             empty = uuid.uuid4()
             await conn.execute("INSERT INTO users (id) VALUES ($1)", empty)
-            await conn.execute("INSERT INTO imported_accounts VALUES ($1, 'firebase-empty', 0)", empty)
         fresh, _ = await sign_in(pool, fake, "person-1")
         used, _ = await sign_in(pool, fake, "person-2")
         await add_food(pool, used)
@@ -91,7 +90,7 @@ def test_refusals(in_database, fake):
         await link_refused(pool, uuid.uuid4(), old, "source does not exist")
         await link_refused(pool, fresh, used, "already has an Apple identity")
         await link_refused(pool, fresh, empty, "holds no data")
-        await link_refused(pool, other, old, "it is an imported account")
+        await link_refused(pool, other, old, "nobody signed in to it")
         await link_refused(pool, used, old, "holds data")
         await link_refused(pool, cleared, old, "was used")
         await link_refused(pool, aged, old, "24 hours")
@@ -292,15 +291,13 @@ def test_a_linked_account_can_be_deleted_and_says_so(in_database, fake):
             temporary, first_token = await sign_in(pool, fake, "person-1")
             await link(conn, temporary, old, yes)
             _, token = await sign_in(pool, fake, "person-1")
-            # Uploaded by the old build after the import: it carries the Firebase uid and no user_id.
-            await conn.execute("INSERT INTO recipe_images (id, size_bytes, owner_uid) VALUES ('late-photo', 1, $1)",
-                               f"firebase-{old}")
+            await conn.execute("INSERT INTO recipe_images (id, size_bytes, user_id) VALUES ('a-photo', 1, $1)", old)
             files = []
 
             async def delete_files(ids):
                 files.extend(ids)
             await delete_account(pool, fake.service(), token, Files(delete_files))
-            assert files == ["late-photo"] and await conn.fetchval("SELECT count(*) FROM recipe_images") == 0
+            assert files == ["a-photo"] and await conn.fetchval("SELECT count(*) FROM recipe_images") == 0
             await refused(authenticate(conn, token), "account_deleted", 410)
             await refused(authenticate(conn, first_token), "session_ended")
     in_database(go)
@@ -326,5 +323,5 @@ def test_the_command_line(in_database, fake, monkeypatch, capsys):
         assert await run("old@example.com", "unlink", "--target", str(old)) == 0
         assert await pool.fetchval(linked, old) is None
         out = capsys.readouterr()
-        assert "imported" in out.out and "Nothing was changed." in out.out and "Refused: 0 fresh" in out.err
+        assert "no sign-in" in out.out and "Nothing was changed." in out.out and "Refused: 0 fresh" in out.err
     in_database(go)

@@ -13,7 +13,7 @@ from app.config import Settings
 from app.emoji import Picker
 from conftest import ADMIN, FakeGemini
 from test_answers import entry, food, recipe
-from test_new_app import JPEG, WEIGHT, running  # noqa: F401
+from test_new_app import JPEG, WEIGHT
 
 SHOP = "zakaz:04820000000017"
 
@@ -1021,7 +1021,7 @@ def test_the_look_after_a_change_starts_with_the_service_unless_the_job_is_turne
 
     without_a_key = FakeGemini()
     without_a_key.enabled = False  # so the worker has nothing to read for the account that is named below
-    for name in ("images", "photos", "firestore_client", "zakaz", "silpo", "varus", "off", "apple_http"):
+    for name in ("images", "photos", "zakaz", "silpo", "varus", "off", "apple_http"):
         monkeypatch.setattr(main, name, Part())
     monkeypatch.setattr(main, "db", Store())
     monkeypatch.setattr(main, "connect", pool)

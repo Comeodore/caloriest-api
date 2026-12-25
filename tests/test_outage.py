@@ -62,6 +62,11 @@ class Link:
         writer.close()
 
 
+def unavailable(method):
+    """Every route that takes a caller looks for the session first, and a session hears `code`."""
+    return 503, {"error" if method == "GET" else "code": "unavailable"}
+
+
 async def timed(call):
     """The result of the call and its seconds. A call that never ends is left behind: waiting for it would hang too."""
     started = time.monotonic()
@@ -76,7 +81,7 @@ def test_a_database_that_refuses(api, db, signed_in, photo_folder, method, path,
     db.down = True
     answer = api.request(method, path, headers=signed_in("ann"), **body)
 
-    assert (answer.status_code, answer.json()) == (503, {"error": "unavailable"})
+    assert (answer.status_code, answer.json()) == unavailable(method)
     assert list(photo_folder.glob("**/*.jpg*")) == []
 
 
@@ -114,7 +119,7 @@ class TestHanging:
 
         answers, afterwards = api.run(scenario)
         assert answers.pop(("GET", "/healthz")) == (503, {"ok": False, "error": "unavailable"}, True)
-        assert answers == {(method, path): (503, {"error": "unavailable"}, True) for method, path, _ in ROUTES}
+        assert answers == {(method, path): (*unavailable(method), True) for method, path, _ in ROUTES}
         assert afterwards == 200
         assert list(photo_folder.glob("**/*.jpg*")) == []
 

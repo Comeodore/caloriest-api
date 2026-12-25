@@ -1,6 +1,7 @@
 """app.db against a real Postgres (test.sh starts one)."""
 import asyncio
 import os
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import asyncpg
@@ -52,9 +53,11 @@ def test_a_barcode_is_found_with_and_without_padding():
 
 def test_expired_shares_are_purged():
     async def scenario(db):
-        now = datetime.now(timezone.utc)
-        await db.create_share("old", "ann", 1, '{"v":1,"d":[]}', now - timedelta(days=1))
-        await db.create_share("new", "ann", 1, '{"v":1,"d":[]}', now + timedelta(days=1))
+        now, ann = datetime.now(timezone.utc), uuid.uuid4()
+        async with db._connection() as conn:
+            await conn.execute("INSERT INTO users (id) VALUES ($1)", ann)
+        await db.create_share("old", ann, 1, '{"v":1,"d":[]}', now - timedelta(days=1))
+        await db.create_share("new", ann, 1, '{"v":1,"d":[]}', now + timedelta(days=1))
         purged = await db.delete_expired_shares()
         return purged, await db.get_share("old"), await db.get_share("new")
 
@@ -127,18 +130,12 @@ def test_answers_of_gemini_that_nothing_leads_to_are_deleted():
 
 def test_photos_of_a_user_are_deleted_and_named():
     async def scenario(db):
-        for image_id, owner in (("a1", "ann"), ("a2", "ann"), ("b1", "bob")):
-            await db.create_recipe_image(image_id, owner, 5)
-        return sorted(await db.delete_recipe_images_of_owner("ann")), await db.delete_recipe_images_of_owner("ann"), await db.recipe_image_ids()
-
-    assert with_database(scenario) == (["a1", "a2"], [], {"b1"})
-
-
-def test_an_imported_user_has_moved():
-    async def scenario(db):
+        ann, bob = uuid.uuid4(), uuid.uuid4()
         async with db._connection() as conn:
-            await conn.execute("INSERT INTO users (id) VALUES ('00000000-0000-4000-8000-000000000001')")
-            await conn.execute("INSERT INTO imported_accounts VALUES ('00000000-0000-4000-8000-000000000001', 'ann', 1)")
-        return await db.has_moved("ann"), await db.has_moved("bob")
+            await conn.execute("INSERT INTO users (id) VALUES ($1), ($2)", ann, bob)
+            for image_id, owner in (("a1", ann), ("a2", ann), ("b1", bob)):
+                await conn.execute("INSERT INTO recipe_images (id, user_id, size_bytes) VALUES ($1, $2, 5)", image_id, owner)
+        counted = await db.count_recipe_images_for_owner(ann), await db.count_recipe_images_for_owner(bob)
+        return counted, sorted(await db.delete_recipe_images_of_owner(ann)), await db.delete_recipe_images_of_owner(ann), await db.recipe_image_ids()
 
-    assert with_database(scenario) == (True, False)
+    assert with_database(scenario) == ((2, 1), ["a1", "a2"], [], {"b1"})

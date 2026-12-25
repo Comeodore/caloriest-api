@@ -14,7 +14,7 @@ from app import migrate, sessions
 from fake_apple import FakeApple
 
 SERVER = os.environ.get("TEST_DATABASE_URL")
-OPS = Path(__file__).resolve().parent.parent / "ops/firebase-exit"
+OPS = Path(__file__).resolve().parent.parent / "ops"
 sys.path.append(str(OPS))
 from finish_restore import finish_restore  # noqa: E402, F401
 from link import link, unlink  # noqa: E402, F401
@@ -137,11 +137,9 @@ async def add_food(conn, user_id) -> uuid.UUID:
 
 
 async def add_imported(conn, email="old@example.com", entries=3) -> uuid.UUID:
-    """An account as the import leaves it: data, a revision, no Apple identity."""
+    """An account as the move from the old backend left it: data, a revision, no Apple identity."""
     user = uuid.uuid4()
     await conn.execute("INSERT INTO users (id, email, revision) VALUES ($1, $2, 1)", user, email)
-    await conn.execute("INSERT INTO imported_accounts (user_id, firebase_uid, revision) VALUES ($1, $2, 1)",
-                       user, f"firebase-{user}")
     food = await add_food(conn, user)
     for day in range(entries):
         await conn.execute(

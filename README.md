@@ -1,10 +1,8 @@
 # caloriest-api
 
 The backend of the Caloriest iOS app: it finds foods and their nutrition, keeps shared recipes and recipe
-photos, and holds the accounts and the data of the new app (diary, foods, recipes, weights). FastAPI and
-Postgres in one container behind Cloudflare. Installed builds from before that keep their data in Firestore;
-this service touches it only when such an account is deleted. The move from there is described in
-`docs/ops/firebase-exit.md`.
+photos, and holds the accounts and their data (diary, foods, recipes, weights). FastAPI and Postgres in one
+container behind Cloudflare.
 
 ## Sources
 
@@ -45,9 +43,9 @@ fail on an unknown `source`, so VARUS is not even asked for them. New fields are
 
 ## Routes
 
-A caller is a session of the new app (`Authorization: Bearer cal_...`) or a Firebase ID token of an installed
-build. The first characters decide, and every route but the sync takes both. Food lookups also take
-`X-Admin-Token`.
+A caller is a session (`Authorization: Bearer cal_...`), which `POST /v1/session` gives. Food lookups also take
+`X-Admin-Token`. Any other bearer token is of a build of the app from before December 2026, which signed in
+elsewhere: it hears 426 `app_too_old` on every route.
 
 | Route | Answer |
 |---|---|
@@ -66,14 +64,11 @@ User data needs the bearer token of its owner; reading a shared recipe or a phot
 | `POST /v1/recipe-image/{id}/copy` | the caller's own copy of a photo, for an imported recipe |
 | `DELETE /v1/account` | deletes everything of the caller; needs a sign-in from the last 10 minutes |
 
-An old build cannot change an account that was imported: 409 `account_moved`, and 503 for `DELETE /v1/account`,
-because that build takes any other refusal for "not supported" and erases Firestore by itself.
-
-Errors are JSON with a stable `error` or `reason`: `unauthorized`, `reauth_required`, `rate_limited`
+Errors are JSON with a stable `error` or `reason`: `unauthorized`, `rate_limited`
 (with `Retry-After`), `sources_unavailable`, `unavailable`, `timeout`, `invalid_payload`, `payload_too_large`,
 `no_macros` (with the name and what else is known).
 
-The accounts and the sync of the new app. `app/sync.py` lists every request and answer; `tests/phone.py` is the
+The accounts and the sync. `app/sync.py` lists every request and answer; `tests/phone.py` is the
 other side of it.
 
 | Route | Answer |
@@ -139,9 +134,8 @@ questions and the most questions of one run (0: no limit).
     SIMULATOR_RUNS=3000 ./test.sh tests/test_simulator.py -s   # a phone against the server, more random runs
     tests/deploy_test.sh               # deploy.sh against the local Docker
     tests/serve.sh 8787                # the service with a fake Apple, for the tests of the app
-    ops/firebase-exit/rehearsal.sh DUMP EXPORT                 # the move from Firebase on a copy of production
 
-Tests never reach the network: retailers, Firebase, Apple and Gemini are faked, and an undescribed request fails
+Tests never reach the network: retailers, Apple and Gemini are faked, and an undescribed request fails
 the test. `requirements.txt` lists the direct dependencies, `requirements.lock` every installed version; the
 image installs the lock file.
 
@@ -152,8 +146,8 @@ image installs the lock file.
     HOST=user@server ./deploy.sh rollback [tag]    # the previous image, or the named one
 
 The new image first answers `/healthz` beside the running container and is swapped in only then. If it fails
-after the swap, the old container comes back by itself. `.env`, `firebase-adc.json` and `apple-key.p8` stay on
-the server and are never copied.
+after the swap, the old container comes back by itself. `.env` and `apple-key.p8` stay on the server
+and are never copied.
 
 ### The schema
 
@@ -164,7 +158,7 @@ image still uses is dropped one release later. An applied file is never edited, 
 
 ## Settings (`.env`)
 
-Required: `DATABASE_URL`, `GEMINI_API_KEY`, `ADMIN_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS`. Everything else
+Required: `DATABASE_URL`, `GEMINI_API_KEY`, `ADMIN_TOKEN`. Everything else
 has a default in `app/config.py`. `GEMINI_MODEL` has to be Gemini 3 or newer: older ones cannot
 search and answer in a fixed form at once. It also has to support `GEMINI_THINKING_LEVEL`.
 

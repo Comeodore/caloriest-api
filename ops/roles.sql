@@ -1,5 +1,5 @@
 -- Two roles instead of one: caloriest_migrator owns the schema and changes it, caloriest_api only reads and writes rows.
--- What the operator runs by hand (import.py, link.py, finish_restore.py) runs as caloriest_migrator too. Those programs
+-- What the operator runs by hand (link.py, finish_restore.py) runs as caloriest_migrator too. Those programs
 -- write to every table, the list of deleted accounts included, so a third role would have the rights of the owner except DDL.
 -- Run by a superuser on the service's database, any number of times:
 --   docker exec -i <postgres container> sh -c 'psql -X -U "$POSTGRES_USER" -d <database>' < roles.sql
@@ -39,7 +39,7 @@ SELECT format('REVOKE %I FROM %I', g.rolname, m.rolname) FROM pg_auth_members x
 JOIN pg_roles g ON g.oid = x.roleid JOIN pg_roles m ON m.oid = x.member WHERE m.rolname IN (:'runtime', :'migrator') \gexec
 
 -- The database: only these two (and superusers). Somebody else who connects as an ordinary role, such as a monitoring
--- exporter, needs his own GRANT CONNECT here: the first table of preflight.sql shows who does.
+-- exporter, needs his own GRANT CONNECT here.
 SELECT format('REVOKE ALL ON DATABASE %I FROM PUBLIC', current_database()) \gexec
 SELECT format('GRANT CONNECT ON DATABASE %I TO %I, %I', current_database(), :'runtime', :'migrator') \gexec
 -- `adopt` compares with temporary tables.
@@ -68,7 +68,6 @@ BEGIN
         FROM pg_catalog.pg_class c LEFT JOIN (VALUES
             ('schema_migrations', ''),
             ('server_state', 'SELECT'),                     -- a new epoch is made by finish_restore.py
-            ('imported_accounts', 'SELECT'),                -- for claim_old_uploads()
             ('account_links', 'SELECT'),                    -- written by link.py
             ('deleted_accounts', 'SELECT'),                 -- written by the trigger of users
             ('applied_changes', 'SELECT, INSERT, DELETE')   -- never edited, deleted after 90 days

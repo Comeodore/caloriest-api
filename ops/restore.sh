@@ -2,7 +2,7 @@
 # Restores a backup, whole or not at all:   ./restore.sh DUMP [more arguments for FINISH_RESTORE]
 #
 # stop the service -> the roles, when the dump has them -> everything in `public` is replaced by the dump, in one
-# transaction -> MIGRATE -> IMPORT -> finish_restore.py -> start the service. There is no other way to restore: after
+# transaction -> MIGRATE -> finish_restore.py -> start the service. There is no other way to restore: after
 # pg_restore alone the phones lose what they already sent. When a step fails, the service stays stopped, and nobody starts it
 # by hand: what failed is above the last line, and after that is repaired the same command is repeated.
 #
@@ -15,9 +15,6 @@
 #   MIGRATE                  optional: `python -m app.migrate up`, when START_SERVICE starts a newer image than the dump. The
 #                            other way round nothing helps: an image that is older than the dump by more than one release
 #                            does not know its tables. Start the image of that time, or a newer one
-#   IMPORT                   optional: `python3 -I import.py EXPORT --account ...` as at the switch, when the dump is from
-#                            before the import. It has to run here, before the new epoch: then the phones that worked
-#                            since are ahead of the import and give their copies back.
 set -euo pipefail
 cd "$(dirname "$0")"
 DUMP="${1:?the dump}"
@@ -57,10 +54,6 @@ fi
 if [ -n "${MIGRATE:-}" ]; then
   step="migrating"
   bash -c "$MIGRATE"
-fi
-if [ -n "${IMPORT:-}" ]; then
-  step="importing"
-  bash -c "$IMPORT"
 fi
 step="finishing the restore"
 bash -c "$FINISH_RESTORE \"\$@\"" finish "$@"

@@ -1,4 +1,4 @@
-"""What a restore from a backup leaves: ops/firebase-exit/finish_restore.py. That a phone gives its copy back is in
+"""What a restore from a backup leaves: ops/finish_restore.py. That a phone gives its copy back is in
 test_answers.py and test_simulator.py, and restore.sh itself in the rehearsal."""
 import json
 
