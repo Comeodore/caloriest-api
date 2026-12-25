@@ -7,8 +7,8 @@ import pytest
 from conftest import ADMIN
 
 DOCS = ["/docs", "/openapi.json"]
-ROUTES = [("GET", path) for path in (*DOCS, "/v1/backfill/images/status", "/v1/backfill/emoji/status")]
-ROUTES += [("POST", path) for path in ("/v1/backfill/images", "/v1/backfill/emoji")]
+ROUTES = [("GET", path) for path in (*DOCS, "/v1/backfill/emoji/status")]
+ROUTES += [("POST", "/v1/backfill/emoji")]
 
 
 @pytest.mark.parametrize("method, path", ROUTES)

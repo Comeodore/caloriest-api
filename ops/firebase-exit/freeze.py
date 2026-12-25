@@ -4,8 +4,8 @@
 
 BEFORE the last export: deploy the output, then export. From then on Firestore cannot change for these users: an old build
 still reads, and every write, a queued one of an offline phone too, is refused. Other users notice nothing.
-Rules do not bind the backend: its nightly job writes emojis and pictures, so BACKFILL_COLLECTIONS= stays empty from the
-export on. The uids are personal: the output goes to the project and never into a repository.
+Rules do not bind the backend: the nightly job of the image of that day wrote emojis and pictures there, so
+BACKFILL_COLLECTIONS= stays empty from the export on. The uids are personal: the output goes to the project and never into a repository.
 Taking it back is deploying the app's own rules again.
 """
 import re

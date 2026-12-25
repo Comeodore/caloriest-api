@@ -70,7 +70,6 @@ class OpenFoodFactsClient:
             "per100g": per100,
             "alcohol": alcohol,
             "isLiquid": is_liquid,
-            "hasEnergy": kcal is not None,
             "hasNutrition": all(per100[k] is not None for k in ("kcal", "protein", "fat", "carbs")),
             "macrosDerived": derived,
             "imageURL": (product.get("image_front_url") or "").strip() or None,

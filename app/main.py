@@ -18,12 +18,11 @@ from starlette.requests import ClientDisconnect
 
 from app.apple_client import AppleHttp, apple_from
 from app.auth import admin_token_matches, verify_bearer, verify_bearer_session, verify_request_auth
+from app.backfill import EmojiBackfiller
 from app.config import get_settings
 from app.db import Database, DatabaseUnavailable, Owner
-from app.emoji_backfill import EmojiBackfiller
 from app.firestore_client import FirestoreClient
 from app.gemini import GeminiClient
-from app.image_backfill import ImageBackfiller
 from app.images import JPEG_MAGIC, MEDIA_TYPES, ImageStore
 from app.lookup import Lookup, for_contract
 from app.off import OpenFoodFactsClient
@@ -85,17 +84,9 @@ emoji_gemini = (
     if settings.backfill_gemini_model
     else gemini
 )
-image_backfiller = ImageBackfiller(
-    firestore_client,
-    zakaz,
-    silpo,
-    db,
-    public_base_url=settings.public_base_url,
-)
 backfiller = EmojiBackfiller(
-    firestore_client,
+    server,
     emoji_gemini,
-    collections=[c.strip() for c in settings.backfill_collections.split(",") if c.strip()],
     delay_seconds=settings.backfill_delay_seconds,
     max_per_run=settings.backfill_max_per_run,
 )
@@ -128,7 +119,7 @@ async def _emoji_scheduler():
             if in_window and last_clean_up != now.date():
                 last_clean_up = now.date()
                 await _clean_up()
-            if in_window and last_run_date != now.date() and not backfiller.running:
+            if settings.backfill_enabled and in_window and last_run_date != now.date() and not backfiller.running:
                 last_run_date = now.date()
                 logger.info(f"🌙 emoji backfill window ({now:%H:%M}) — starting")
                 await backfiller.run(reason="scheduled")
@@ -347,40 +338,14 @@ async def product_image(slug: str):
 async def force_emoji_backfill(background: BackgroundTasks, force: bool = False, delay: float = 0):
     if backfiller.running:
         return JSONResponse({"status": "already_running"}, status_code=409)
-    if not firestore_client.enabled:
-        return JSONResponse({"status": "firestore_unavailable"}, status_code=503)
     background.add_task(backfiller.run, reason="forced", force=force, delay_override=(delay or None))
     logger.info(f"🎨 emoji backfill triggered via API (force={force}, delay={delay})")
     return {"status": "started", "force": force, "delay": delay or None}
 
 
-@app.post("/v1/backfill/images", dependencies=[Depends(require_admin)])
-async def force_image_backfill(background: BackgroundTasks):
-    if image_backfiller.running:
-        return JSONResponse({"status": "already_running"}, status_code=409)
-    if not firestore_client.enabled:
-        return JSONResponse({"status": "firestore_unavailable"}, status_code=503)
-    background.add_task(image_backfiller.run, reason="forced")
-    logger.info("🖼️ image backfill triggered via API")
-    return {"status": "started"}
-
-
-@app.get("/v1/backfill/images/status", dependencies=[Depends(require_admin)])
-async def image_backfill_status():
-    return {
-        "running": image_backfiller.running,
-        "firestore_enabled": firestore_client.enabled,
-        "last_summary": image_backfiller.last_summary,
-    }
-
-
 @app.get("/v1/backfill/emoji/status", dependencies=[Depends(require_admin)])
 async def emoji_backfill_status():
-    return {
-        "running": backfiller.running,
-        "firestore_enabled": firestore_client.enabled,
-        "last_summary": backfiller.last_summary,
-    }
+    return {"running": backfiller.running, "last_summary": backfiller.last_summary}
 
 
 async def _body(request: Request, limit: int) -> Optional[bytes]:

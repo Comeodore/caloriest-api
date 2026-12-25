@@ -271,6 +271,30 @@ class Server:
         """Every transaction that writes a synced row of a user, an import too: lock the user row first, this last."""
         return await db.fetchval("UPDATE users SET revision = revision + 1 WHERE id = $1 RETURNING revision", user_id)
 
+    async def fill(self, user_id, fills):
+        """What the service adds to rows of a user by itself, as app/backfill.py does. `fills` is [(table, id, was, now)]
+        with the names of tables.py; `was` and `now` are {field: value}. A row is written only while it is as `was`: one
+        that was edited or deleted meanwhile, or that the schema refuses as `now`, is left alone. Says for each fill
+        whether it was written. The phones hear of it as of any change: the revision is one higher, so they download."""
+        written = []
+        async with self.pool.acquire() as db, db.transaction():
+            if not await db.fetchval("SELECT true FROM users WHERE id = $1 FOR UPDATE", user_id):
+                return [False] * len(fills)
+            for table, key, was, now in fills:
+                require(set(was) | set(now) <= set(COLUMNS[table]) - {KEY[table], "ingredients"} - IMMUTABLE)
+                sets = ", ".join(f"{in_postgres(field)} = ${n}" for n, field in enumerate(now, 3))
+                same = "".join(f" AND {in_postgres(field)} IS NOT DISTINCT FROM ${n}" for n, field in enumerate(was, 3 + len(now)))
+                try:
+                    async with db.transaction():
+                        written.append(bool(await db.fetchval(
+                            f"UPDATE {in_postgres(table)} SET {sets} WHERE user_id = $1 AND {in_postgres(KEY[table])} = $2{same}"
+                            " RETURNING true", user_id, key, *now.values(), *was.values())))
+                except (asyncpg.IntegrityConstraintViolationError, asyncpg.DataError):
+                    written.append(False)
+            if any(written):
+                await self.raise_revision(db, user_id)
+        return written
+
     # -- checks ------------------------------------------------------------------------------------------------------
 
     @staticmethod

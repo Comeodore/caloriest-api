@@ -109,7 +109,7 @@ class Rehearsal:
 
     async def start(self, image, name="api", wait=True, **variables):
         """As run_container of deploy.sh, with the variables that point at outside.py."""
-        variables = {"DATABASE_URL": self.url("caloriest_api", self.password), "BACKFILL_COLLECTIONS": "", "GEMINI_API_KEY": "none", "ADMIN_TOKEN": "admin",
+        variables = {"DATABASE_URL": self.url("caloriest_api", self.password), "BACKFILL_ENABLED": "false", "BACKFILL_COLLECTIONS": "", "GEMINI_API_KEY": "none", "ADMIN_TOKEN": "admin",
                      "GOOGLE_APPLICATION_CREDENTIALS": "/app/firebase-adc.json", "SSL_CERT_FILE": "/app/outside.pem",
                      "REQUESTS_CA_BUNDLE": "/app/outside.pem", "APPLE_TEAM_ID": "TEAM", "APPLE_KEY_ID": "KEY", "IMAGE_CACHE_DIR": "/data/images",
                      **variables}

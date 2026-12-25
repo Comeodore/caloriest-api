@@ -1,231 +1,263 @@
+"""The emoji job of app/backfill.py against accounts in a real Postgres, with phones over the routes of the sync: what gets
+an emoji, what is left alone, and how a phone hears of it."""
 import asyncio
-import copy
+import uuid
 
+import asyncpg
 import pytest
-from google.api_core.exceptions import FailedPrecondition, NotFound, PermissionDenied
 
+from app import main
+from app.backfill import EmojiBackfiller
 from app.config import Settings
-from app.emoji_backfill import EmojiBackfiller
-from app.firestore_client import FirestoreClient
-from app.image_backfill import ImageBackfiller
+from test_answers import food, recipe
+from test_new_app import WEIGHT, running  # noqa: F401
+
+SHOP = "zakaz:04820000000017"
 
 
-class Reference:
-    def __init__(self, store, path):
-        self._store = store
-        self.path = path
-
-    @property
-    def parent(self):
-        return Reference(self._store, self.path.rsplit("/", 1)[0])
-
-    def update(self, fields, option=None):
-        self._store.write(self.path, fields, option)
+def numbered(number, name, **fields):
+    """A product whose place in the order of the job is known: it goes through an account by id."""
+    return {**food(name), "id": f"00000000-0000-4000-8000-{number:012}", **fields}
 
 
-class Snapshot:
-    def __init__(self, store, path):
-        self.reference = Reference(store, path)
-        self.update_time = store.versions[path]
-        self._data = copy.deepcopy(store.docs[path])
-
-    def to_dict(self):
-        return self._data
-
-
-class Firestore:
-    """Documents by path. Every write moves the version, and a stale one is refused as the server does."""
-
-    def __init__(self):
-        self.docs = {}
-        self.versions = {}
-        self.broken = set()
-        self._clock = 0
-
-    def put(self, path, data):
-        self._clock += 1
-        self.docs[path] = data
-        self.versions[path] = self._clock
-
-    def delete(self, path):
-        del self.docs[path], self.versions[path]
-
-    def write(self, path, fields, option):
-        if path in self.broken:
-            raise PermissionDenied(f"no access to {path}")
-        if path not in self.docs:
-            raise NotFound(f"no document to update: {path}")
-        if option is not None and option["last_update_time"] != self.versions[path]:
-            raise FailedPrecondition("the stored version does not match the required base version")
-        self.put(path, {**self.docs[path], **fields})
-
-    def write_option(self, **option):
-        return option
-
-    def collection_group(self, name):
-        paths = [path for path in self.docs if path.split("/")[-2] == name]
-        store = self
-
-        class Group:
-            def stream(self):
-                return [Snapshot(store, path) for path in paths]
-
-        return Group()
-
-
-class Lookups:
-    """Stands in for Gemini and for the product table. `during[name]` runs while that lookup is on its way."""
+class Picker:
+    """Stands in for Gemini: an emoji by name, or an exception to raise. `during[name]` runs while that question is on
+    its way."""
 
     enabled = True
 
-    def __init__(self):
-        self.during = {}
+    def __init__(self, emoji):
+        self.emoji, self.during, self.asked = emoji, {}, []
 
     async def pick_emoji(self, name, brand):
-        self.during.get(name, lambda: None)()
-        return "🍲"
-
-    async def get_product_by_barcode(self, ean):
-        self.during.get(ean, lambda: None)()
-        return {"slug": f"zakaz:{ean}", "image_url": "https://img.test/1.jpg"}
-
-
-EAN = "04820000000017"
-PICTURE = f"https://api.test/v1/image/zakaz:{EAN}"
+        self.asked.append((name, brand))
+        if name in self.during:
+            await self.during[name]()
+        answer = self.emoji[name]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
 
-@pytest.fixture
-def store():
-    return Firestore()
+def emoji_job(picker, **options):
+    return EmojiBackfiller(main.server, picker, delay_seconds=0, **options)
 
 
-@pytest.fixture
-def lookups():
-    return Lookups()
+async def downloaded(phone, known):
+    """What a phone that has `known` gets: the rows by table and id, and the revision. None when it has everything."""
+    copy = await phone.client.get("/v1/data", headers=phone.headers, params={"epoch": phone.epoch, "knownRevision": known})
+    if copy.status_code == 204:
+        return None
+    assert copy.status_code == 200, copy.text[:300]
+    copy = copy.json()
+    return {table: {row["id"]: row for row in copy["data"][table]} for table in ("foods", "recipes")}, copy["revision"]
 
 
-def client_for(store):
-    client = FirestoreClient()
-    client._db = store
-    return client
+def test_the_emoji_job_fills_what_has_neither_and_the_phone_downloads_it(running):
+    async def scenario(phone, pool):
+        anna = phone()
+        await anna.sign_in()
+        soup, bread = food("Борщ"), {**food("Хліб"), "inLibrary": False}
+        dish = recipe(soup["id"])
+        assert await anna.change(inserts={"foods": [soup, bread], "recipes": [dish]}) == {"revision": 1}
+
+        summary = await emoji_job(Picker({"Борщ": "🍲", "Хліб": "🍞", "Soup": "🥣"})).run()
+
+        assert (summary["status"], summary["updated"]) == ("completed", {"foods": 2, "recipes": 1})
+        assert (summary["scanned"], summary["gemini_calls"], summary["skipped"], summary["errors"]) == (3, 3, 0, 0)
+        rows, revision = await downloaded(anna, known=1)
+        # Only the emoji is new, and the account moved one step for all three rows.
+        assert rows["foods"] == {soup["id"]: {**soup, "emoji": "🍲"}, bread["id"]: {**bread, "emoji": "🍞"}}
+        assert rows["recipes"] == {dish["id"]: {**dish, "emoji": "🥣"}}
+        assert revision == 2
+        # A change that the phone made before it heard of the emoji is sent again on top of the download.
+        assert await anna.change(409, base=1, inserts=WEIGHT) == {"code": "stale", "revision": 2}
+        assert await anna.change(base=2, inserts=WEIGHT) == {"revision": 3}
+    running(scenario)
 
 
-def emoji_job(store, lookups):
-    job = EmojiBackfiller(
-        client_for(store), lookups, collections=["foods", "ingredients", "dishes", "diary"], delay_seconds=0
-    )
-    return asyncio.run(job.run())
+def test_the_emoji_job_leaves_what_has_a_picture_or_an_emoji(running):
+    async def scenario(phone, pool):
+        anna = phone()
+        await anna.sign_in()
+        pictured = {**food("Молоко"), "source": "zakaz", "catalogSlug": SHOP, "hasImage": True}
+        chosen = {**food("Сир"), "emoji": "🧀"}
+        dish = {**recipe(chosen["id"]), "emoji": "🥗"}
+        await anna.change(inserts={"foods": [pictured, chosen], "recipes": [dish]})
+        picker = Picker({})
+
+        summary = await emoji_job(picker).run()
+
+        assert (summary["status"], summary["updated"]) == ("completed", {"foods": 0, "recipes": 0})
+        assert (summary["skipped_with_image"], summary["errors"], picker.asked) == (1, 0, [])
+        assert await downloaded(anna, known=1) is None  # nothing was written, so no phone downloads anything
+    running(scenario)
 
 
-def image_job(store, lookups):
-    job = ImageBackfiller(client_for(store), None, None, lookups, public_base_url="https://api.test", delay_seconds=0)
-    return asyncio.run(job.run())
+def test_the_emoji_job_asks_once_for_a_name_and_brand(running):
+    async def scenario(phone, pool):
+        anna, boris = phone("anna"), phone("boris")
+        await anna.sign_in()
+        await boris.sign_in()
+        hers = [{**food("Кефір"), "brand": "Ферма"}, {**food("Рис"), "emoji": "🍚"}]
+        his = [{**food("кефір "), "brand": "ФЕРМА"}, food("Рис"), food("Кефір")]
+        await anna.change(inserts={"foods": hers})
+        await boris.change(inserts={"foods": his})
+        picker = Picker({"Кефір": "🥛", "кефір ": "🥛"})
+
+        summary = await emoji_job(picker).run()
+
+        # The kefir of the brand once for both accounts, the one without a brand once, and rice has its emoji already.
+        assert sorted(brand is None for _, brand in picker.asked) == [False, True]
+        assert (summary["gemini_calls"], summary["updated"]["foods"]) == (2, 4)
+        rows, _ = await downloaded(boris, known=1)
+        assert {row["name"]: row["emoji"] for row in rows["foods"].values()} == {"кефір ": "🥛", "Рис": "🍚", "Кефір": "🥛"}
+        assert (await downloaded(anna, known=1))[0]["foods"][hers[0]["id"]]["emoji"] == "🥛"
+    running(scenario)
 
 
-def test_emoji_job_fills_what_is_missing(store, lookups):
-    store.put("users/ann/foods/f", {"name": "Борщ", "kcal": 50})
-    store.put("users/ann/dishes/d", {"name": "Обід", "ingredients": [{"name": "Буряк", "g": 10}, {"name": "Сіль", "emoji": "🧂"}]})
+def test_the_emoji_job_keeps_what_the_phone_changed_meanwhile(running):
+    async def scenario(phone, pool):
+        anna = phone()
+        await anna.sign_in()
+        renamed, deleted, chosen, same = food("Борщ"), food("Рис"), food("Сир"), food("Хліб")
+        base = (await anna.change(inserts={"foods": [renamed, deleted, chosen, same]}))["revision"]
 
-    summary = emoji_job(store, lookups)
+        def meanwhile(**parts):
+            async def change():
+                nonlocal base
+                base = (await anna.change(base=base, **parts))["revision"]
+            return change
 
-    assert store.docs["users/ann/foods/f"] == {"name": "Борщ", "kcal": 50, "emoji": "🍲"}
-    assert store.docs["users/ann/dishes/d"] == {
-        "name": "Обід", "emoji": "🍲", "ingredients": [{"name": "Буряк", "g": 10, "emoji": "🍲"}, {"name": "Сіль", "emoji": "🧂"}]
-    }
-    assert summary["updated"] == {"foods": 1, "ingredients": 0, "dishes": 1, "dish_ingredients": 1, "diary": 0}
-    assert (summary["skipped_changed"], summary["errors"]) == (0, 0)
+        picker = Picker({"Борщ": "🍲", "Рис": "🍚", "Сир": "🫕", "Хліб": "🍞"})
+        picker.during["Борщ"] = meanwhile(updates={"foods": [{"id": renamed["id"], "name": "Борщ червоний"}]})
+        picker.during["Рис"] = meanwhile(deletes={"foods": [deleted["id"]]})
+        picker.during["Сир"] = meanwhile(updates={"foods": [{"id": chosen["id"], "emoji": "🧀"}]})
 
+        summary = await emoji_job(picker).run()
 
-def test_emoji_job_keeps_a_dish_edited_meanwhile(store, lookups):
-    path = "users/ann/dishes/d"
-    store.put(path, {"name": "Обід", "ingredients": [{"name": "Буряк", "g": 10}]})
-    edited = {"name": "Обід", "ingredients": [{"name": "Буряк", "g": 250}, {"name": "Картопля", "g": 100}]}
-    lookups.during["Буряк"] = lambda: store.put(path, edited)
-
-    summary = emoji_job(store, lookups)
-
-    assert store.docs[path] == edited
-    assert summary["skipped_changed"] == 1
-    assert summary["errors"] == 0
-    assert not any(summary["updated"].values())
-
-
-def test_emoji_job_skips_a_food_edited_or_deleted_meanwhile(store, lookups, caplog):
-    store.put("users/ann/foods/edited", {"name": "Борщ"})
-    store.put("users/ann/foods/deleted", {"name": "Рис"})
-    store.put("users/ann/foods/same", {"name": "Сир"})
-    lookups.during["Борщ"] = lambda: store.put("users/ann/foods/edited", {"name": "Борщ", "emoji": "🥣"})
-    lookups.during["Рис"] = lambda: store.delete("users/ann/foods/deleted")
-
-    summary = emoji_job(store, lookups)
-
-    assert store.docs == {
-        "users/ann/foods/edited": {"name": "Борщ", "emoji": "🥣"},
-        "users/ann/foods/same": {"name": "Сир", "emoji": "🍲"},
-    }
-    assert summary["updated"]["foods"] == 1
-    assert (summary["skipped_changed"], summary["errors"]) == (2, 0)
-    assert [r for r in caplog.records if r.levelname != "INFO"] == []
+        assert (summary["updated"]["foods"], summary["skipped"], summary["errors"]) == (1, 3, 0)
+        rows, revision = await downloaded(anna, known=1)
+        assert rows["foods"] == {
+            renamed["id"]: {**renamed, "name": "Борщ червоний"},
+            chosen["id"]: {**chosen, "emoji": "🧀"},
+            same["id"]: {**same, "emoji": "🍞"},
+        }
+        assert revision == 5  # three changes of the phone, then one step of the job
+    running(scenario)
 
 
-def test_emoji_job_is_off_without_collections(lookups, monkeypatch):
-    """deploy.sh starts a new container beside the running one with this setting."""
+def test_the_emoji_job_writes_what_it_found_before_it_had_to_stop(running):
+    async def scenario(phone, pool):
+        anna = phone()
+        await anna.sign_in()
+        first, second, third = numbered(1, "Борщ"), numbered(2, "Рис"), numbered(3, "Сир")
+        await anna.change(inserts={"foods": [first, second, third]})
+        out_of_quota = Picker({"Борщ": "🍲", "Рис": RuntimeError("429 RESOURCE_EXHAUSTED"), "Сир": "🧀"})
+
+        summary = await emoji_job(out_of_quota).run()
+
+        assert (summary["status"], summary["updated"]["foods"]) == ("stopped_rate_limited", 1)
+        assert out_of_quota.asked == [("Борщ", None), ("Рис", None)]
+        rows, revision = await downloaded(anna, known=1)
+        assert ([rows["foods"][food["id"]]["emoji"] for food in (first, second, third)], revision) == (["🍲", None, None], 2)
+
+        limited = Picker({"Рис": "🍚", "Сир": "🧀"})
+        summary = await emoji_job(limited, max_per_run=1).run()
+
+        assert (summary["status"], summary["updated"]["foods"], limited.asked) == ("partial_max_reached", 1, [("Рис", None)])
+        rows, revision = await downloaded(anna, known=2)
+        assert ([rows["foods"][food["id"]]["emoji"] for food in (first, second, third)], revision) == (["🍲", "🍚", None], 3)
+    running(scenario)
+
+
+def test_the_emoji_job_picks_every_emoji_anew_when_forced(running):
+    async def scenario(phone, pool):
+        anna = phone()
+        await anna.sign_in()
+        old = {**food("Хліб"), "emoji": "🍞"}
+        pictured = {**food("Молоко"), "source": "zakaz", "catalogSlug": SHOP, "hasImage": True}
+        await anna.change(inserts={"foods": [old, pictured]})
+
+        summary = await emoji_job(Picker({"Хліб": "🥖"})).run(reason="forced", force=True)
+
+        assert (summary["updated"]["foods"], summary["skipped_with_image"], summary["errors"]) == (1, 1, 0)
+        rows, _ = await downloaded(anna, known=1)
+        assert rows["foods"] == {old["id"]: {**old, "emoji": "🥖"}, pictured["id"]: pictured}
+    running(scenario)
+
+
+def test_the_emoji_job_does_nothing_without_gemini(running):
+    async def scenario(phone, pool):
+        anna = phone()
+        await anna.sign_in()
+        await anna.change(inserts={"foods": [food("Борщ")]})
+        picker = Picker({})
+        picker.enabled = False
+
+        assert await emoji_job(picker).run() == {"status": "gemini_disabled"}
+        assert await downloaded(anna, known=1) is None
+    running(scenario)
+
+
+def test_an_account_that_cannot_be_written_is_an_error_and_names_nothing(running, caplog):
+    async def scenario(phone, pool):
+        anna = phone()
+        await anna.sign_in()
+        await anna.change(inserts={"foods": [food("Борщ домашній")]})
+
+        class Locked:
+            pool = main.server.pool
+
+            async def fill(self, user_id, fills):
+                raise asyncpg.LockNotAvailableError("canceling statement due to lock timeout: Борщ домашній")
+
+        summary = await EmojiBackfiller(Locked(), Picker({"Борщ домашній": "🍲"}), delay_seconds=0).run()
+
+        assert (summary["status"], summary["updated"]["foods"], summary["skipped"], summary["errors"]) == ("completed", 0, 0, 1)
+        assert await downloaded(anna, known=1) is None
+        assert "Борщ" not in caplog.text and anna.user not in caplog.text
+        assert await main.server.fill(uuid.uuid4(), [("foods", uuid.uuid4(), {}, {"emoji": "🍲"})]) == [False]  # an account that is gone
+    running(scenario)
+
+
+@pytest.mark.parametrize("setting, runs", [(None, ["scheduled"]), ("false", [])])
+def test_the_nightly_start_can_be_turned_off(monkeypatch, setting, runs):
+    """deploy.sh tries a new container beside the running one with BACKFILL_ENABLED=false. BACKFILL_COLLECTIONS, which
+    the server still has in its .env, switches nothing."""
     monkeypatch.setenv("BACKFILL_COLLECTIONS", "")
-    collections = Settings(database_url="unused").backfill_collections.split(",")
-    no_reads = object()
+    monkeypatch.delenv("BACKFILL_ENABLED", raising=False)
+    if setting:
+        monkeypatch.setenv("BACKFILL_ENABLED", setting)
+    started = []
 
-    summary = asyncio.run(EmojiBackfiller(client_for(no_reads), lookups, collections=collections).run())
+    class Job:
+        running = False
 
-    assert (summary["status"], summary["scanned"], summary["gemini_calls"]) == ("completed", 0, 0)
+        async def run(self, reason):
+            started.append(reason)
 
+    class NoShares:
+        async def delete_expired_shares(self):
+            return 0
 
-def test_image_job_fills_what_is_missing(store, lookups):
-    store.put("users/ann/foods/f", {"name": "Сік", "barcode": EAN})
-    store.put("users/ann/diary/e", {"name": "Сік", "foodId": "foods/f"})
-    store.put("users/ann/dishes/d", {"name": "Обід", "ingredients": [{"name": "Сік", "barcode": EAN, "g": 10}]})
+    async def nothing():
+        pass
 
-    summary = image_job(store, lookups)
+    monkeypatch.setattr(main.settings, "backfill_enabled", Settings(_env_file=None, database_url="unused").backfill_enabled)
+    monkeypatch.setattr(main.settings, "backfill_start_hour", 0)
+    monkeypatch.setattr(main.settings, "backfill_end_hour", 24)
+    monkeypatch.setattr(main.settings, "backfill_check_interval_seconds", 0)
+    monkeypatch.setattr(main, "backfiller", Job())
+    monkeypatch.setattr(main, "db", NoShares())
+    monkeypatch.setattr(main, "_clean_up", nothing)
 
-    assert store.docs["users/ann/foods/f"]["imageURL"] == PICTURE
-    assert store.docs["users/ann/diary/e"]["imageURL"] == PICTURE
-    assert store.docs["users/ann/dishes/d"]["ingredients"] == [{"name": "Сік", "barcode": EAN, "g": 10, "imageURL": PICTURE}]
-    assert summary["updated"] == {"foods": 1, "ingredients": 0, "diary": 1, "dish_ingredients": 1}
-    assert (summary["skipped_changed"], summary["errors"]) == (0, 0)
+    async def a_few_rounds():
+        scheduler = asyncio.create_task(main._emoji_scheduler())
+        await asyncio.sleep(0.05)
+        scheduler.cancel()
+        await asyncio.gather(scheduler, return_exceptions=True)
 
+    asyncio.run(a_few_rounds())
 
-def test_image_job_keeps_a_dish_edited_meanwhile(store, lookups):
-    path = "users/ann/dishes/d"
-    store.put(path, {"name": "Обід", "ingredients": [{"name": "Сік", "barcode": EAN, "g": 10}]})
-    edited = {"name": "Обід", "ingredients": [{"name": "Вода", "g": 200}]}
-    lookups.during[EAN] = lambda: store.put(path, edited)
-
-    summary = image_job(store, lookups)
-
-    assert store.docs[path] == edited
-    assert summary["skipped_changed"] == 1
-    assert summary["errors"] == 0
-    assert not any(summary["updated"].values())
-
-
-def test_image_job_skips_documents_deleted_meanwhile(store, lookups):
-    store.put("users/ann/foods/f", {"name": "Сік", "barcode": EAN})
-    store.put("users/ann/ingredients/i", {"name": "Сік", "barcode": EAN})
-    lookups.during[EAN] = lambda: store.delete("users/ann/foods/f")
-
-    summary = image_job(store, lookups)
-
-    assert store.docs == {"users/ann/ingredients/i": {"name": "Сік", "barcode": EAN, "imageURL": PICTURE}}
-    assert (summary["skipped_changed"], summary["errors"]) == (1, 0)
-
-
-@pytest.mark.parametrize("job", [emoji_job, image_job])
-def test_a_failed_write_is_an_error_not_an_update(store, lookups, caplog, job):
-    path = "users/ann/dishes/d"
-    store.put(path, {"name": "Обід", "ingredients": [{"name": "Сік", "barcode": EAN}]})
-    store.broken.add(path)
-
-    summary = job(store, lookups)
-
-    assert not any(summary["updated"].values())
-    assert (summary["skipped_changed"], summary["errors"]) == (0, 1)
-    assert "users/ann" not in caplog.text
+    assert started == runs  # once a night, however often the scheduler looks

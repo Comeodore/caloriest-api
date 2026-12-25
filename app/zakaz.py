@@ -94,7 +94,6 @@ def _map_product(item: dict, store_id: str) -> Optional[dict]:
         "packSize": _num(item.get("volume")) or _num(item.get("weight")),
         "byWeight": (item.get("unit") or "").strip().lower() in ("кг", "kg"),
         "country": (item.get("country") or None),
-        "hasEnergy": label["kcal"] is not None,
         "hasNutrition": all(per100[k] is not None for k in ("kcal", "protein", "fat", "carbs")),
         "macrosDerived": derived,
         "imageURL": _image_url(item),
@@ -117,19 +116,18 @@ class ZakazClient:
     async def close(self) -> None:
         await self._client.aclose()
 
-    async def search(self, query: str, limit: int = 30, page: int = 0, require_macros: bool = True) -> list:
+    async def search(self, query: str, limit: int = 30, page: int = 0) -> list:
         params = {"q": query}
         if page and page > 0:
             params["page"] = page + 1  # zakaz counts from 1
         data = await get_json(self._client, f"/stores/{self._search_store}/products/search/", self._timeout, params)
         results = (data or {}).get("results") or []
-        gate = "hasNutrition" if require_macros else "hasEnergy"
         out = []
         for item in results[:limit]:
             mapped = _map_product(item, self._search_store)
-            if mapped and mapped[gate] and mapped["name"]:
+            if mapped and mapped["hasNutrition"] and mapped["name"]:
                 out.append(mapped)
-        logger.info(f"🛒 zakaz search '{query}' -> {len(out)}/{len(results)} usable ({gate})")
+        logger.info(f"🛒 zakaz search '{query}' -> {len(out)}/{len(results)} usable")
         return out
 
     async def _product_in_store(self, store_id: str, ean: str) -> Optional[dict]:
@@ -137,13 +135,12 @@ class ZakazClient:
         product = (data or {}).get("product")
         return _map_product({**product, "ean": product.get("ean") or ean}, store_id) if product else None
 
-    async def find(self, ean: str, require_macros: bool = True) -> Found:
+    async def find(self, ean: str) -> Found:
         """Asks every store at once. The first one in their order that has the product complete gives the answer.
 
         zakaz answers for any code, with the code as the title. Another title means that the product is real.
         """
         code = gtin14(ean)
-        gate = "hasNutrition" if require_macros else "hasEnergy"
         stores = [NOVUS_STORE] if code.startswith("novus") else self._barcode_stores
         found = Found(asked=len(stores))
         tasks = [asyncio.create_task(self._product_in_store(store_id, code)) for store_id in stores]
@@ -155,7 +152,7 @@ class ZakazClient:
                     logger.warning(f"⚠️ zakaz store {store_id} unavailable for {code}: {e}")
                     found.failed += 1
                     continue
-                if mapped and mapped[gate]:
+                if mapped and mapped["hasNutrition"]:
                     logger.info(f"🔎 zakaz barcode {code} found in store {store_id}")
                     found.product = mapped
                     return found
@@ -166,8 +163,8 @@ class ZakazClient:
         logger.info(f"🔎 zakaz barcode {code} not found ({found.asked - found.failed}/{found.asked} stores answered)")
         return found
 
-    async def barcode(self, ean: str, require_macros: bool = True) -> Optional[dict]:
-        found = await self.find(ean, require_macros)
+    async def barcode(self, ean: str) -> Optional[dict]:
+        found = await self.find(ean)
         if not found.product and found.failed:
             raise SourceUnavailable(f"{found.failed} of {found.asked} stores did not answer")
         return found.product

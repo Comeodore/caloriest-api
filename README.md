@@ -3,8 +3,8 @@
 The backend of the Caloriest iOS app: it finds foods and their nutrition, keeps shared recipes and recipe
 photos, and holds the accounts and the data of the new app (diary, foods, recipes, weights). FastAPI and
 Postgres in one container behind Cloudflare. Installed builds from before that keep their data in Firestore;
-this service touches it in the nightly emoji job and when such an account is deleted. The move from there is
-described in `docs/ops/firebase-exit.md`.
+this service touches it only when such an account is deleted. The move from there is described in
+`docs/ops/firebase-exit.md`.
 
 ## Sources
 
@@ -93,12 +93,19 @@ the owner is known and keep the older form: 413 `invalid_size`, 415 `jpeg_only`,
 
 Others: `GET /healthz` (503 when the database does not answer), `GET /v1/status`, the universal links
 (`/.well-known/apple-app-site-association`, `/r/{token}`), and with the `X-Admin-Token` header
-`/docs`, `/openapi.json`, `/v1/backfill/emoji`, `/v1/backfill/images` and their `/status`.
+`/docs`, `/openapi.json`, `/v1/backfill/emoji` and its `/status`.
 
 The emoji job runs by itself once a night between 02:00 and 06:00 Kyiv time, and before it a clean-up: old
 questions without an answer, changes applied more than 90 days ago, and photo files without a row, which wait
 30 days in `aside/`. When most files have no row it moves none and says so in the log: look whether this is the
-right database, then `python -m app.photos /data/images/recipe --even-most`. The image job runs only by hand.
+right database, then `python -m app.photos /data/images/recipe --even-most`.
+
+The emoji job works on the accounts in Postgres (`app/backfill.py`). It asks Gemini for an emoji for every
+product that has neither an emoji nor a picture and for every recipe without an emoji, once for a name and
+brand. A row is written only while it is still as the job read it, and the revision of its account goes up, so
+the phones download it like any other change. It never changes a number. `BACKFILL_ENABLED=false` turns the nightly start off; `BACKFILL_GEMINI_MODEL`,
+`BACKFILL_DELAY_SECONDS` and `BACKFILL_MAX_PER_RUN` are the model, the pause between two questions and the most
+questions of one night (0: no limit).
 
 ## Development
 

@@ -48,8 +48,8 @@ class Settings(BaseSettings):
     admin_token: str = ""
     moved_uids: str = ""  # Firebase uids whose accounts move to the new server, from before the last export on
     firebase_project_id: str = "caloriest-febf1"
+    backfill_enabled: bool = True  # the nightly emoji job; deploy.sh turns it off in the container it only tries
     backfill_gemini_model: str = ""
-    backfill_collections: str = "foods,ingredients,dishes,diary"
     backfill_start_hour: int = 2
     backfill_end_hour: int = 6
     backfill_delay_seconds: float = 2.0

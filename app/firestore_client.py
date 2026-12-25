@@ -1,7 +1,5 @@
 import logging
 
-from google.api_core.exceptions import FailedPrecondition, NotFound
-
 logger = logging.getLogger(__name__)
 
 # Far below the 500 writes of one commit: its size limit also counts the index entries of what it deletes.
@@ -30,20 +28,11 @@ class FirestoreClient:
             self._db = firestore.client()
             logger.info("✅ Firestore connected")
         except Exception as e:
-            logger.warning(f"⚠️ Firestore init failed ({e}); emoji backfill disabled")
+            logger.warning(f"⚠️ Firestore init failed ({e}); an old build cannot delete its account")
             self._db = None
 
     def client(self):
         return self._db
-
-    def update_if_unchanged(self, snapshot, fields: dict) -> bool:
-        """Writes only while the document is still as it was read; False when it was edited or deleted since."""
-        unchanged = self._db.write_option(last_update_time=snapshot.update_time)
-        try:
-            snapshot.reference.update(fields, option=unchanged)
-        except (FailedPrecondition, NotFound):
-            return False
-        return True
 
     def delete_user(self, uid: str) -> int:
         """Deletes users/{uid} and everything below it; returns how many documents were below.

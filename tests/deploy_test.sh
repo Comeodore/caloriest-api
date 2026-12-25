@@ -78,7 +78,7 @@ echo "stub $(cat version) starts with token $ADMIN_TOKEN"
 mkdir -p /www
 case "$(cat mode)" in
   good) [ ! -s /app/firebase-adc.json ] || [ ! -s /data/images/photo.jpg ] || cp version /www/healthz ;;
-  good-beside) [ "${BACKFILL_COLLECTIONS-unset}" != "" ] || cp version /www/healthz ;;
+  good-beside) [ "${BACKFILL_ENABLED-unset}${BACKFILL_COLLECTIONS-unset}" != "false" ] || cp version /www/healthz ;;
 esac
 exec httpd -f -p 9999 -h /www
 STUB
