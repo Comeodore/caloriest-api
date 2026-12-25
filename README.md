@@ -96,8 +96,8 @@ Others: `GET /healthz` (503 when the database does not answer), `GET /v1/status`
 `/docs`, `/openapi.json`, `/v1/backfill/emoji` and its `/status`.
 
 The emoji job runs by itself once a night between 02:00 and 06:00 Kyiv time, and before it a clean-up: old
-questions without an answer, changes applied more than 90 days ago, and photo files without a row, which wait
-30 days in `aside/`. When most files have no row it moves none and says so in the log: look whether this is the
+questions without an answer, answers of Gemini that no remembered question and no product of a user leads to,
+changes applied more than 90 days ago, and photo files without a row, which wait 30 days in `aside/`. When most files have no row it moves none and says so in the log: look whether this is the
 right database, then `python -m app.photos /data/images/recipe --even-most`.
 
 The emoji job works on the accounts in Postgres (`app/backfill.py`). It asks Gemini for an emoji for every

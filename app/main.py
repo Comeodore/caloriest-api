@@ -100,6 +100,7 @@ async def _clean_up():
 
     for what, work in (
         ("old misses", lambda: db.delete_old_misses(settings.gemini_neg_cache_days)),
+        ("unreachable answers", db.delete_unreachable_answers),
         ("applied changes", server.every_night),
         ("recipe-image files", sweep_photos),
     ):

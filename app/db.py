@@ -169,6 +169,19 @@ class Database:
             )
             return int(result.split()[-1])
 
+    async def delete_unreachable_answers(self) -> int:
+        """The answers of Gemini that nothing leads to any more. Such a row is read only through its remembered question,
+        or shown for a product of a user that names it; a question asked again stores its new answer under another slug."""
+        async with self._connection() as conn:
+            result = await conn.execute(
+                """
+                DELETE FROM products p WHERE p.source = 'gemini'
+                    AND NOT EXISTS (SELECT FROM gemini_queries q WHERE q.slug = p.slug)
+                    AND NOT EXISTS (SELECT FROM foods f WHERE f.catalog_slug = p.slug)
+                """
+            )
+            return int(result.split()[-1])
+
     async def count(self) -> dict:
         async with self._connection() as conn:
             total = await conn.fetchval("SELECT count(*) FROM products")

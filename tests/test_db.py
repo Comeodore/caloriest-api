@@ -108,6 +108,23 @@ def test_old_questions_without_an_answer_are_deleted():
     assert with_database(scenario) == (1, [False, True, True])
 
 
+def test_answers_of_gemini_that_nothing_leads_to_are_deleted():
+    async def scenario(db):
+        user = "00000000-0000-4000-8000-000000000001"
+        for slug, source in (("gemini-asked", "gemini"), ("gemini-saved", "gemini"), ("gemini-old", "gemini"), ("zakaz:1", "zakaz")):
+            await db.upsert_product(slug, "Сирок", None, 52, 3, 2, 5, source=source)
+        await db.set_query_alias("сирок", "gemini-asked", True)
+        async with db._connection() as conn:
+            await conn.execute("INSERT INTO users (id) VALUES ($1)", user)
+            await conn.execute(
+                "INSERT INTO foods (user_id, id, in_library, name, kcal_per_100, created_at, catalog_slug) "
+                "VALUES ($1, $1, false, 'Сирок', 52, now(), 'gemini-saved')", user)
+        deleted = await db.delete_unreachable_answers()
+        return deleted, [bool(await db.get_product(slug)) for slug in ("gemini-asked", "gemini-saved", "gemini-old", "zakaz:1")]
+
+    assert with_database(scenario) == (1, [True, True, False, True])
+
+
 def test_photos_of_a_user_are_deleted_and_named():
     async def scenario(db):
         for image_id, owner in (("a1", "ann"), ("a2", "ann"), ("b1", "bob")):
