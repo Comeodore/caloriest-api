@@ -182,6 +182,26 @@ class Database:
             )
             return int(result.split()[-1])
 
+    async def get_emoji_pick(self, question_key: str) -> Optional[dict]:
+        """What app/emoji.py was answered to this question, and by which prompt. An emoji of NULL is an answer: none."""
+        async with self._connection() as conn:
+            row = await conn.fetchrow("SELECT emoji, prompt_version FROM emoji_picks WHERE question_key = $1", question_key)
+            return dict(row) if row else None
+
+    async def set_emoji_pick(self, question_key: str, emoji: Optional[str], prompt_version: int) -> None:
+        async with self._connection() as conn:
+            await conn.execute(
+                """
+                INSERT INTO emoji_picks (question_key, emoji, prompt_version, picked_at)
+                VALUES ($1, $2, $3, now())
+                ON CONFLICT (question_key) DO UPDATE SET
+                    emoji = EXCLUDED.emoji,
+                    prompt_version = EXCLUDED.prompt_version,
+                    picked_at = now()
+                """,
+                question_key, emoji, prompt_version,
+            )
+
     async def count(self) -> dict:
         async with self._connection() as conn:
             total = await conn.fetchval("SELECT count(*) FROM products")
@@ -201,7 +221,7 @@ class Database:
     async def get_share(self, token: str) -> Optional[dict]:
         async with self._connection() as conn:
             row = await conn.fetchrow(
-                "SELECT token, owner_uid, v, payload, expires_at FROM recipe_shares WHERE token = $1",
+                "SELECT token, v, payload, expires_at FROM recipe_shares WHERE token = $1",
                 token,
             )
             return dict(row) if row else None

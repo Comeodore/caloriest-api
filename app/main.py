@@ -21,6 +21,7 @@ from app.auth import admin_token_matches, verify_bearer, verify_bearer_session, 
 from app.backfill import EmojiBackfiller
 from app.config import get_settings
 from app.db import Database, DatabaseUnavailable, Owner
+from app.emoji import Picker
 from app.firestore_client import FirestoreClient
 from app.gemini import GeminiClient
 from app.images import JPEG_MAGIC, MEDIA_TYPES, ImageStore
@@ -77,18 +78,20 @@ server = Server(None, apple_from(settings, apple_http), photos)  # its connectio
 gemini = GeminiClient(
     settings.gemini_api_key, settings.gemini_model, settings.gemini_timeout_seconds, settings.gemini_thinking_level
 )
-lookup = Lookup(settings, db, zakaz, silpo, varus, off, gemini)
-firestore_client = FirestoreClient(settings.firebase_project_id)
 emoji_gemini = (
     GeminiClient(settings.gemini_api_key, settings.backfill_gemini_model, settings.gemini_timeout_seconds)
     if settings.backfill_gemini_model
     else gemini
 )
+picker = Picker(db, emoji_gemini)
+lookup = Lookup(settings, db, zakaz, silpo, varus, off, gemini, picker)
+firestore_client = FirestoreClient(settings.firebase_project_id)
 backfiller = EmojiBackfiller(
     server,
-    emoji_gemini,
+    picker,
     delay_seconds=settings.backfill_delay_seconds,
     max_per_run=settings.backfill_max_per_run,
+    after_change_seconds=settings.backfill_after_change_seconds,
 )
 
 
@@ -145,13 +148,14 @@ async def lifespan(app: FastAPI):
     images.prepare()
     photos.prepare()
     firestore_client.connect()
-    scheduler_task = asyncio.create_task(_emoji_scheduler())
+    tasks = [asyncio.create_task(_emoji_scheduler())]
+    if settings.backfill_enabled:
+        server.food_changed = backfiller.changed
+        tasks.append(asyncio.create_task(backfiller.work()))
     yield
-    scheduler_task.cancel()
-    try:
-        await scheduler_task
-    except asyncio.CancelledError:
-        pass
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
     await zakaz.close()
     await silpo.close()
     await varus.close()
@@ -336,17 +340,17 @@ async def product_image(slug: str):
 
 
 @app.post("/v1/backfill/emoji", dependencies=[Depends(require_admin)])
-async def force_emoji_backfill(background: BackgroundTasks, force: bool = False, delay: float = 0):
+async def force_emoji_backfill(background: BackgroundTasks, force: bool = False, delay: float = 0, dry_run: bool = False):
     if backfiller.running:
         return JSONResponse({"status": "already_running"}, status_code=409)
-    background.add_task(backfiller.run, reason="forced", force=force, delay_override=(delay or None))
-    logger.info(f"🎨 emoji backfill triggered via API (force={force}, delay={delay})")
-    return {"status": "started", "force": force, "delay": delay or None}
+    background.add_task(backfiller.run, reason="forced", force=force, delay_override=(delay or None), dry_run=dry_run)
+    logger.info(f"🎨 emoji backfill triggered via API (force={force}, dry_run={dry_run}, delay={delay})")
+    return {"status": "started", "force": force, "dry_run": dry_run, "delay": delay or None}
 
 
 @app.get("/v1/backfill/emoji/status", dependencies=[Depends(require_admin)])
 async def emoji_backfill_status():
-    return {"running": backfiller.running, "last_summary": backfiller.last_summary}
+    return {"running": backfiller.running, "waiting": backfiller.waiting, "last_summary": backfiller.last_summary}
 
 
 async def _body(request: Request, limit: int) -> Optional[bytes]:

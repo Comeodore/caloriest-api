@@ -59,7 +59,7 @@ def test_expired_shares_are_purged():
         return purged, await db.get_share("old"), await db.get_share("new")
 
     purged, old, new = with_database(scenario)
-    assert (purged, old, new["owner_uid"]) == (1, None, "ann")
+    assert (purged, old, set(new), new["token"]) == (1, None, {"token", "v", "payload", "expires_at"}, "new")
 
 
 def test_products_of_the_wanted_sources_are_found_by_barcode_newest_first():

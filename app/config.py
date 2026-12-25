@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     ai_timeout_seconds: float = 25.0
     account_timeout_seconds: float = 25.0  # deleting an account; a repeat finishes what is left
     gemini_timeout_seconds: float = 60.0  # one request to Gemini, longer than any lookup: a late answer is still saved
+    emoji_timeout_seconds: float = 2.0  # how long a product that Gemini found waits for its emoji; a later answer is kept
     database_timeout_seconds: float = 2.0  # one answer of the database
 
     zakaz_search_store: str = "482010105"
@@ -48,11 +49,13 @@ class Settings(BaseSettings):
     admin_token: str = ""
     moved_uids: str = ""  # Firebase uids whose accounts move to the new server, from before the last export on
     firebase_project_id: str = "caloriest-febf1"
-    backfill_enabled: bool = True  # the nightly emoji job; deploy.sh turns it off in the container it only tries
+    # The emoji job, each night and after a change of a phone; deploy.sh turns it off in the container it only tries.
+    backfill_enabled: bool = True
     backfill_gemini_model: str = ""
     backfill_start_hour: int = 2
     backfill_end_hour: int = 6
     backfill_delay_seconds: float = 2.0
+    backfill_after_change_seconds: float = 3.0  # from the last change of an account to the look at its rows
     backfill_max_per_run: int = 0
     backfill_check_interval_seconds: int = 600
 

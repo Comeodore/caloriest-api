@@ -34,14 +34,13 @@ def copied(**changes) -> dict:
         "is_liquid": False,
         "serving_g": None,
         "serving_name": None,
-        "emoji": "🍪",
         **changes,
     }
 
 
 KETCHUP = copied(
     product_name="Кетчуп", quote="27 ккал, білки 0,4 г, жири 0 г, вуглеводи 6,2 г", basis_quote="Порція 28 г",
-    basis="per_portion", portion=28, kcal=27, protein=0.4, fat=0, carbs=6.2, emoji="🥫",
+    basis="per_portion", portion=28, kcal=27, protein=0.4, fat=0, carbs=6.2,
 )
 
 
@@ -55,7 +54,10 @@ class TestReading:
 
         assert (answer["found"], refused) == (True, None)
         assert numbers(answer) == (450, 7, 18.5, 64)
-        assert (answer["product_name"], answer["emoji"], answer["is_liquid"]) == ("Печиво", "🍪", False)
+        assert (answer["product_name"], answer["is_liquid"]) == ("Печиво", False)
+
+    def test_an_emoji_beside_the_numbers_is_not_read(self):
+        assert "emoji" not in read_answer({**copied(), "emoji": "🍪"})[0]
 
     def test_numbers_of_a_portion_are_converted_here(self):
         assert numbers(read_answer(KETCHUP)[0]) == (96.4, 1.4, 0, 22.1)
@@ -208,12 +210,23 @@ class TestCall:
         google.text = json.dumps({**copied(), "barcode_quote": "Штрихкод 4820000000024"})
         assert asyncio.run(client.lookup_barcode(CODE)) == {"found": False}
 
-    def test_an_emoji_is_asked_without_a_search_and_a_form(self, client, google):
-        google.text = "🍪"
+    def test_the_numbers_are_asked_for_without_a_word_about_an_emoji(self, client, google):
+        asyncio.run(client.lookup("печиво"))
+        asyncio.run(client.lookup_barcode(CODE))
 
-        assert asyncio.run(client.pick_emoji("Печиво")) == "🍪"
+        assert [body["contents"][0]["parts"][0]["text"] == "печиво" for _, body in google.requests] == [True, False]
+        for _, body in google.requests:
+            assert "emoji" not in json.dumps(body, ensure_ascii=False).casefold()  # not in the instruction, not in the form
+
+    def test_an_emoji_is_asked_without_a_search_in_a_form_of_its_own(self, client, google):
+        google.text = '{"what": "cookies", "emoji": "🍪"}'
+
+        assert asyncio.run(client.emoji_answer("Product: Печиво")) == google.text
         body = google.requests[0][1]
-        assert ("tools" in body, body.get("generationConfig")) == (False, {})
+        config = body["generationConfig"]
+        assert ("tools" in body, "thinkingConfig" in config, config["responseMimeType"]) == (False, False, "application/json")
+        assert body["contents"][0]["parts"] == [{"text": "Product: Печиво"}]
+        assert list(config["responseJsonSchema"]["properties"]) == ["what", "emoji"]
 
     def test_the_thinking_level_is_a_setting(self):
         level = GeminiClient("key", "model", timeout=30, thinking="low")._config.thinking_config.thinking_level

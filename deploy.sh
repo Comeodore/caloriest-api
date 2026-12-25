@@ -199,7 +199,7 @@ release() { # tag, "built" when the image is new
   [ -z "$2" ] || update_schema "$image" "$tag"
 
   say "==> try $tag beside the running container"
-  # No nightly job in a container that is only tried. BACKFILL_COLLECTIONS is what the release before this switch reads,
+  # No emoji job, by night or after a change, in a container that is only tried. BACKFILL_COLLECTIONS is what the release before this switch reads,
   # and a rollback tries that one here too.
   run_container "$CONTAINER-next" "$image" -e BACKFILL_ENABLED=false -e BACKFILL_COLLECTIONS= -p 127.0.0.1::9999
   port="$(docker port "$CONTAINER-next" 9999/tcp | head -1 | sed 's/.*://')"

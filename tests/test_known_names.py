@@ -9,7 +9,7 @@ CODE = "04820188110133"
 PHOTO = {"s350x350": "https://img.zakaz.ua/s.jpg", "s1350x1350": "https://img.zakaz.ua/l.jpg"}
 MOJITO = zakaz_product(CODE, "Limofresh Мохіто 0,5л", brand="Limofresh", img=PHOTO)
 NUMBERS = {"found": True, "product_name": "Mojito drink", "brand": "Other", "calories": 24, "protein": 0, "fat": 0,
-           "carbs": 6, "is_liquid": True, "emoji": "🥤"}
+           "carbs": 6, "is_liquid": True}
 
 
 @pytest.fixture(autouse=True)
@@ -21,13 +21,14 @@ def nobody_else_knows(upstreams):
 def test_gemini_is_asked_by_name_and_the_product_stays_the_shops(api, upstreams, db, gemini):
     upstreams.on("/stores/48246401/", {"product": MOJITO})
     gemini.answers["Limofresh Мохіто"] = NUMBERS
+    gemini.picks["Product: Мохіто\nBrand: Limofresh"] = "🥤"
 
     body = api.get(f"/v1/barcode/{CODE}").json()
 
-    assert gemini.calls == ["Limofresh Мохіто"]
+    assert (gemini.calls, gemini.questions) == (["Limofresh Мохіто"], [])  # it has the shop's picture: no emoji is asked for
     assert (body["source"], body["name"], body["brand"]) == ("gemini", "Мохіто", "Limofresh")
     assert body["per100g"] == {"kcal": 24, "protein": 0, "fat": 0, "carbs": 6}
-    assert (body["barcode"], body["isLiquid"], body["emoji"]) == (CODE, True, "🥤")
+    assert (body["barcode"], body["isLiquid"], body["emoji"]) == (CODE, True, None)
     row = db.products[body["slug"]]
     assert (row["name"], row["image_url"]) == ("Limofresh Мохіто 0,5л", "https://img.zakaz.ua/l.jpg")
 

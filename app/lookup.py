@@ -6,7 +6,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional, Tuple
 from urllib.parse import quote
 
-from app.gemini import make_slug, retry_seconds
+from app.emoji import product_question
+from app.gemini import is_quota_error, make_slug, retry_seconds
 from app.merge import merge_results, slug_for
 from app.nutrition import alcohol_limit, macros_consistent, resolve_zero_macro, usable_label
 from app.restaurants import find_dish
@@ -220,7 +221,6 @@ def _gemini_row(data: dict, code: Optional[str], known: dict, name: Optional[str
         "package_g": _package(known),
         "default_serving_g": _num(data.get("serving_g")) or None,
         "serving_name": _text(data.get("serving_name")),
-        "emoji": _text(data.get("emoji")),
         "image_url": None if _is_varus(known) else known.get("imageLargeURL") or known.get("imageURL"),
     }
 
@@ -228,7 +228,7 @@ def _gemini_row(data: dict, code: Optional[str], known: dict, name: Optional[str
 class Lookup:
     """Search, product, barcode and AI lookups over all sources. Each answers with an HTTP status and a body."""
 
-    def __init__(self, settings, db, zakaz, silpo, varus, off, gemini):
+    def __init__(self, settings, db, zakaz, silpo, varus, off, gemini, picker):
         self.settings = settings
         self.db = db
         self.zakaz = zakaz
@@ -236,7 +236,9 @@ class Lookup:
         self.varus = varus
         self.off = off
         self.gemini = gemini
+        self.picker = picker
         self._in_flight: dict[str, asyncio.Task] = {}
+        self._choosing: set[asyncio.Task] = set()  # the loop holds a task only weakly
 
     def _proxy_image_url(self, slug: Optional[str], upstream: Optional[str]) -> Optional[str]:
         if not slug or not upstream:
@@ -302,6 +304,7 @@ class Lookup:
         async def answer() -> Optional[dict]:
             row = _gemini_row(await ask(), code, known or {}, name)
             if row:
+                row["emoji"] = await self._emoji(row)
                 row = await self._db(self.db.upsert_product(**row)) or row
             if row or remember_miss:
                 await self._db(self.db.set_query_alias(key, row and row["slug"], found=bool(row)))
@@ -317,6 +320,26 @@ class Lookup:
             task = self._in_flight[key] = asyncio.create_task(answer())
             task.add_done_callback(finished)
         return await asyncio.shield(task)
+
+    async def _emoji(self, row: dict) -> Optional[str]:
+        """The emoji of a product that Gemini found, or None when it has a picture, as in app/backfill.py, or when
+        app/emoji.py has no answer in its short time: the product is not held back for a decoration. The choice goes on
+        by itself and is kept, so whoever saves the product gets the emoji a little later without another question."""
+        if row["image_url"]:
+            return None
+
+        def finished(task: asyncio.Task) -> None:
+            self._choosing.discard(task)
+            if not task.cancelled() and task.exception():
+                logger.warning(f"⚠️ emoji error: {type(task.exception()).__name__}")  # its text can name a product
+
+        choice = asyncio.create_task(self.picker.pick(product_question(row["name"], row["brand"])))
+        self._choosing.add(choice)
+        choice.add_done_callback(finished)
+        try:
+            return await _within(_now() + self.settings.emoji_timeout_seconds, asyncio.shield(choice))
+        except Exception:  # too late, or failed: `finished` says which failure
+            return None
 
     async def _selected(self, mapped: dict, code: Optional[str] = None, scanned: Optional[str] = None) -> dict:
         row = _product_row(mapped, code)
@@ -476,7 +499,7 @@ class Lookup:
             except TimeoutError:
                 return 504, {"error": "timeout"}
             except Exception as e:
-                if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
+                if is_quota_error(e):
                     body = {"error": "rate_limited", "found": False, "query": q, "reason": "ai_rate_limited"}
                     return 429, body, {"Retry-After": str(max(1, math.ceil(retry_seconds(str(e), default=60.0))))}
                 return 502, {"found": False, "query": q, "reason": "ai_error"}

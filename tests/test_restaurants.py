@@ -86,3 +86,12 @@ def test_a_wrong_stored_answer_is_not_served_any_more(api, db, gemini):
 
     assert api.get("/v1/ai", params={"q": "соус кетчуп мак дональдс"}).json()["per100g"]["kcal"] == 103.6
     assert main.lookup.gemini.calls == []
+
+
+def test_a_dish_keeps_the_emoji_typed_here_and_the_picker_is_not_asked(api, gemini):
+    gemini.picks["Product: Картопля Фрі велика\nBrand: McDonald's"] = "🥔"
+
+    body = api.get("/v1/ai", params={"q": "картопля фрі велика макдональдс"}).json()
+
+    assert (body["found"], body["name"], body["emoji"]) == (True, LARGE, "🍟")
+    assert (gemini.calls, gemini.questions) == ([], [])

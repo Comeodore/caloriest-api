@@ -100,12 +100,37 @@ questions without an answer, answers of Gemini that no remembered question and n
 changes applied more than 90 days ago, and photo files without a row, which wait 30 days in `aside/`. When most files have no row it moves none and says so in the log: look whether this is the
 right database, then `python -m app.photos /data/images/recipe --even-most`.
 
-The emoji job works on the accounts in Postgres (`app/backfill.py`). It asks Gemini for an emoji for every
-product that has neither an emoji nor a picture and for every recipe without an emoji, once for a name and
-brand. A row is written only while it is still as the job read it, and the revision of its account goes up, so
-the phones download it like any other change. It never changes a number. `BACKFILL_ENABLED=false` turns the nightly start off; `BACKFILL_GEMINI_MODEL`,
-`BACKFILL_DELAY_SECONDS` and `BACKFILL_MAX_PER_RUN` are the model, the pause between two questions and the most
-questions of one night (0: no limit).
+`app/emoji.py` is the one place that chooses the emoji of a product or a recipe. One prompt serves both. An answer
+is one emoji of a closed list of food emoji, or null: nothing fits. Anything else, also an emoji that is not of the
+list, is a failure, of which nothing is kept and after which the question is asked again. An answer is kept in the
+table `emoji_picks`, so the same thing has the same emoji in every account and Gemini is asked once for it. A recipe
+is asked about with its main ingredients. A new `PROMPT_VERSION` there makes every kept answer count as absent.
+
+`emoji_picks` is the service's own: it is not synced and no phone sees it. Its key is a hash of what was asked, the
+name and the brand of a product, or the name and the main ingredients of a recipe. So it stores no word that a user
+typed and names no account. The key is no secret: whoever guesses a name can compute it. A row belongs to no account
+and stays when the account that led to it is deleted.
+
+The lookup asks for the emoji of a product that Gemini found and that has no picture, and waits
+`EMOJI_TIMEOUT_SECONDS` at most. Without an answer by then the product is answered without an emoji; the answer that
+comes later is still kept. The dishes of `app/restaurants.py` keep the emoji typed there.
+
+The emoji job (`app/backfill.py`) works on the accounts in Postgres. A product gets an emoji while it has neither an
+emoji nor a picture. A recipe always has the emoji chosen for its name and main ingredients, also when that is none:
+no app lets the user choose it, so one that arrives with another emoji, or is renamed, is corrected. The job looks at
+an account `BACKFILL_AFTER_CHANGE_SECONDS` after a phone wrote a product or a recipe of it, and at all of them once a
+night. A row is written only while it is still as the job read it, and the revision of its account goes up, so the
+phones download it like any other change. It never changes a number. After a restore from a backup it writes nothing
+to an account until a phone wrote to it. An account that cannot be read is an error of the run, which goes on.
+
+`POST /v1/backfill/emoji?force=true` gives every product without a picture the chosen emoji too, whatever it has; the
+kept answers are still used. That replaces the emoji that a phone gave to a product and the one typed for a restaurant
+dish that somebody saved, and it sets an emoji to none where nothing fits. With `&dry_run=true` a run chooses and
+keeps the answers and counts what it would write, but writes no row of a user; the real run after it finds every
+answer kept. `emoji_picks` shows only hashes, so the answers are reviewed in the rows of the accounts after a run.
+`BACKFILL_ENABLED=false` turns off the nightly start and the look after a change; `BACKFILL_GEMINI_MODEL` (empty:
+`GEMINI_MODEL`), `BACKFILL_DELAY_SECONDS` and `BACKFILL_MAX_PER_RUN` are the model that chooses, the pause between two
+questions and the most questions of one run (0: no limit).
 
 ## Development
 

@@ -207,8 +207,9 @@ def no_database(request, db, limits, monkeypatch):
     if request.param == "down":
         db.down = True
     else:
-        limits(database=0.05)
-        monkeypatch.setattr(main.lookup, "db", Hanging())
+        limits(database=0.05, emoji=0.05)
+        for owner in (main.lookup, main.picker):
+            monkeypatch.setattr(owner, "db", Hanging())
 
 
 class TestWithoutTheDatabase:

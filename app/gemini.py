@@ -8,8 +8,8 @@ from typing import Optional, Tuple
 from google import genai
 from google.genai import types
 
+from app import emoji
 from app.nutrition import KJ_PER_KCAL
-from app.text import strip_brand_from_name
 
 logger = logging.getLogger(__name__)
 
@@ -27,17 +27,7 @@ DATA RULES:
 - Copy the energy in kcal and in kJ separately, each only if it is printed.
 - If the product or its numbers are not confirmed, the status is "not_found".
   If several different products fit and you cannot tell which one is meant,
-  it is "ambiguous". In both cases the other fields are null.
-- "emoji" shows the product's TYPE - the kind of food it IS - ignoring
-  flavour, fillings, toppings and brand. The type word WINS even over a
-  famous brand: cookie/печиво 🍪, bar/батончик 🍫, candy 🍬, ice cream 🍦,
-  cake 🍰, yogurt 🥛, cheese 🧀, bread 🍞, cereal 🥣, soup 🍲, salad 🥗,
-  pasta 🍝, pizza 🍕, juice 🧃, water 💧. "Печиво Oreo" -> 🍪 (NOT 🍫);
-  "strawberry cheesecake" -> 🍰 (NOT 🍓). A product that IS a condiment maps
-  to a condiment emoji: соус/кетчуп/гірчиця/майонез 🥫, соєвий/теріякі/унагі
-  🍶, песто 🌿. If there is no type word, use the headline raw ingredient
-  (plain apple -> 🍎). An approximate food emoji beats null; null ONLY if the
-  item is not food or drink at all."""
+  it is "ambiguous". In both cases the other fields are null."""
 
 SYSTEM_INSTRUCTION = """You find nutrition facts for a calorie-tracking app whose users are in UKRAINE.
 You find ONE web page that states them for the requested product and copy
@@ -111,96 +101,9 @@ def retry_seconds(msg: str, default: float = 12.0) -> float:
         return default
 
 
-EMOJI_INSTRUCTION = """You assign ONE emoji to a food or drink product in a calorie-tracking app.
-Product names are Ukrainian retail items, written in Ukrainian, Russian or
-English.
-
-THE RULE: the emoji shows what the product IS - its product TYPE. Flavours,
-fillings, toppings, "зі смаком ..." phrases and brands NEVER decide the
-emoji. A sauce, fruit or ingredient mentioned INSIDE a dish name is only a
-flavour ("курка в медовому соусі" is chicken, "чіпси зі смаком сметани" are
-chips). But when the product itself IS a condiment - a bottle of ketchup, a
-jar of mustard - then condiment IS the type and it gets a condiment emoji.
-
-Step 1 - find the TYPE noun (what kind of product it is) and map it with
-this table. The type ALWAYS wins, even over a famous brand's associations:
-  cookie/печиво/вафлі → 🍪 · bar/батончик → 🍫 · chocolate/шоколад → 🍫
-  candy/цукерки/зефір/пастила/драже → 🍬 · ice cream/морозиво → 🍦
-  cake/торт/тістечко/десерт/чізкейк → 🍰 · pastry/випічка/круасан/булочка → 🥐
-  yogurt/йогурт/сметана/вершки/сирок → 🥛 · milk/молоко/кефір/ряжанка → 🥛
-  cheese/сир (у т.ч. кисломолочний/творог) → 🧀 · butter/масло вершкове → 🧈
-  egg/яйця → 🥚 · bread/хліб/батон/лаваш → 🍞
-  cereal/пластівці/гранола/каша/крупа/булгур/кускус → 🥣 · rice/рис → 🍚
-  chips/чіпси → 🍟 · crackers/сухарики/сушки/хлібці/крекер → 🍘
-  popcorn/попкорн → 🍿 · nuts/горіхи/фісташки/насіння → 🥜
-  soup/суп/борщ/бульйон → 🍲 · salad/салат → 🥗
-  pasta/макарони/спагеті/локшина/лазанья → 🍝 · pizza/піца → 🍕
-  burger/бургер → 🍔 · sandwich/сендвіч/бутерброд/шаурма/тортилья → 🥪
-  dumplings/вареники/пельмені → 🥟 · pancakes/млинці/оладки/сирники → 🥞
-  sausage/ковбаса/сосиски/шинка → 🌭 · bacon/бекон → 🥓
-  meat/м'ясо/свинина/яловичина/фарш/ребра → 🥩
-  chicken/курка/птиця/індичка/качка → 🍗 · fish/риба/тунець/оселедець → 🐟
-  shrimp/креветки → 🦐 · crab sticks/крабові палички → 🦀
-  sauce/соус/кетчуп/майонез/гірчиця/аджика/хрін/маринад/дресинг → 🥫
-    (except soy-based Asian sauces: соєвий/теріякі/унагі → 🍶 · песто → 🌿)
-  honey/мед → 🍯 · oil/олія → 🫒 (оливкова) or 🌻 (соняшникова та інші)
-  juice/сік/морс → 🧃 · water/вода → 💧
-  soda/лимонад/квас/газованка/солодкий напій → 🥤
-  coffee/кава/раф/лате → ☕ · tea/чай → 🍵 · beer/пиво → 🍺 · wine/вино → 🍷
-
-Step 2 - if no type word from the table fits, use the headline ingredient
-the product is built on. A plain single food maps directly: банан → 🍌,
-авокадо → 🥑, полуниця → 🍓, кукурудза → 🌽, мідії → 🦪.
-
-Step 3 - if the exact type is still unclear, pick the closest BROADER food
-emoji yourself: any condiment → 🥫, any grain product → 🥣, any sweet → 🍬,
-any drink → 🥤, any meat dish → 🥩. A reasonable approximate emoji is
-ALWAYS better than refusing.
-
-The "Brand:" line is only a weak hint when the type is unclear (a water
-brand suggests 💧, a confectionery brand 🍬). It must NEVER override the
-type word from Step 1.
-
-Worked examples (note what to IGNORE):
-- "Печиво Oreo"                    → 🍪 (type = cookie; NOT 🍫 from the brand)
-- "Батончик Snickers"              → 🍫 (type = bar; NOT 🥜 peanuts)
-- "Йогурт полуничний"              → 🥛 (type = yogurt; NOT 🍓 strawberry)
-- "Куряче філе в медовому соусі"   → 🍗 (a chicken dish; sauce is a flavour)
-- "Чіпси зі смаком сметани"        → 🍟 (type = chips; NOT 🥛 sour cream)
-- "Суп з яловичиною та грибами"    → 🍲 (type = soup; NOT 🥩 or 🍄)
-- "Соус барбекю зі сливами й медом" → 🥫 (the product IS a sauce; NOT 🍯)
-- "Гірчиця американська негостра"  → 🥫 (a condiment product)
-- "Соус соєвий класичний"          → 🍶 (soy-based Asian sauce)
-- "Шоколадні пластівці"            → 🥣 (type = cereal; NOT 🍫 chocolate)
-
-Reply with EXACTLY one emoji character and nothing else - no words, no
-quotes, no explanation. Reply with a single dash "-" ONLY if the item is
-clearly NOT a food or drink at all (household goods, cosmetics, batteries).
-Never reply "-" for anything a human can eat or drink."""
-
-_EMOJI_JOINERS = {0x200D, 0xFE0F, 0xFE0E}
-
-
-def extract_emoji(text: str):
-    if not text:
-        return None
-    s = text.strip().strip("\"'`").strip()
-    if not s:
-        return None
-    out = []
-    for ch in s:
-        cp = ord(ch)
-        if not out:
-            if cp < 0x2190:
-                continue
-            out.append(ch)
-            continue
-        if cp in _EMOJI_JOINERS or 0x1F3FB <= cp <= 0x1F3FF or cp >= 0x2190:
-            out.append(ch)
-        else:
-            break
-    emoji = "".join(out).strip()
-    return emoji or None
+def is_quota_error(e: Exception) -> bool:
+    """Whether Gemini refused because the quota is used up, however it names that."""
+    return "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e)
 
 
 def make_slug(brand, name) -> str:
@@ -250,7 +153,6 @@ _FIELDS = {
                                   "never invented"),
     "serving_name": _field("string", "Short name of that serving in the language of product_name: '1 батончик', "
                                      "'пляшка 0.5 л'"),
-    "emoji": _field("string", "Exactly one emoji"),
 }
 _BARCODE_FIELDS = {
     "status": _FIELDS["status"],
@@ -335,7 +237,7 @@ def read_answer(data: dict, code: Optional[str] = None) -> Tuple[dict, Optional[
 
     return {
         "found": True,
-        **{key: data.get(key) for key in ("product_name", "brand", "serving_g", "serving_name", "emoji")},
+        **{key: data.get(key) for key in ("product_name", "brand", "serving_g", "serving_name")},
         "is_liquid": data["basis"] == "per_100ml" or bool(data.get("is_liquid")),
         "calories": per_100("kj", 1 / KJ_PER_KCAL) if kcal is None else per_100("kcal"),
         "protein": per_100("protein"),
@@ -358,8 +260,11 @@ class GeminiClient:
         self._client = genai.Client(api_key=api_key, http_options=http_options) if api_key else None
         self._config = self._search_config(SYSTEM_INSTRUCTION, _FIELDS, thinking)
         self._barcode_config = self._search_config(BARCODE_INSTRUCTION, _BARCODE_FIELDS, thinking)
+        # No search and no thinking level: the model's own default is enough to choose one of a list.
         self._emoji_config = types.GenerateContentConfig(
-            system_instruction=[types.Part.from_text(text=EMOJI_INSTRUCTION)],
+            system_instruction=[types.Part.from_text(text=emoji.INSTRUCTION)],
+            response_mime_type="application/json",
+            response_json_schema=_schema(emoji.FIELDS),
         )
 
     @staticmethod
@@ -376,42 +281,31 @@ class GeminiClient:
     def enabled(self) -> bool:
         return self._enabled
 
-    async def pick_emoji(self, name: str, brand: str = None):
-        if not self._enabled:
-            return None
-        name = (name or "").strip()
-        if not name:
-            return None
-        brand = (brand or "").strip()
-        clean_name = strip_brand_from_name(name, brand) if brand else name
-        if brand:
-            label = f"Product: {clean_name}\nBrand: {brand}"
-        else:
-            label = f"Product: {clean_name}"
-        log_label = clean_name + (f" [{brand}]" if brand else "")
+    async def emoji_answer(self, question: str) -> str:
+        """What the model says to a question of app/emoji.py, as the text of its form. A quota that is used up for a
+        moment and a busy service are waited for; what still fails raises. The log never has the question: it holds a
+        name that a user typed."""
         attempt = 0
         while True:
             try:
                 resp = await self._client.aio.models.generate_content(
                     model=self._model,
-                    contents=[types.Content(role="user", parts=[types.Part.from_text(text=label)])],
+                    contents=[types.Content(role="user", parts=[types.Part.from_text(text=question)])],
                     config=self._emoji_config,
                 )
-                emoji = extract_emoji(resp.text or "")
-                logger.info(f"🎨 gemini emoji '{log_label[:40]}' -> {emoji or '∅'}")
-                return emoji
+                logger.info(f"🎨 gemini emoji {_cost(resp)}")
+                return resp.text or ""
             except Exception as e:
                 msg = str(e)
                 attempt += 1
-                is_429 = "429" in msg or "RESOURCE_EXHAUSTED" in msg
                 is_503 = "503" in msg or "UNAVAILABLE" in msg
-                if is_429 and attempt <= 6:
+                if is_quota_error(e) and attempt <= 6:
                     wait = min(retry_seconds(msg) + 1.0, 30.0)
-                    logger.warning(f"⚠️ gemini emoji '{log_label[:30]}' 429, wait {wait:.0f}s (attempt {attempt}/6)")
+                    logger.warning(f"⚠️ gemini emoji 429, wait {wait:.0f}s (attempt {attempt}/6)")
                     await asyncio.sleep(wait)
                     continue
                 if is_503 and attempt <= 2:
-                    logger.warning(f"⚠️ gemini emoji '{log_label[:30]}' 503, retry {attempt}/2")
+                    logger.warning(f"⚠️ gemini emoji 503, retry {attempt}/2")
                     await asyncio.sleep(2.0 * attempt)
                     continue
                 raise

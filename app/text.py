@@ -9,7 +9,8 @@ _KEEP = re.compile(r"[^\w.\s]", re.UNICODE)
 _DECIMAL = re.compile(r"\d+\.\d+")
 
 
-def _fold(s: str) -> str:
+def fold(s: str) -> str:
+    """Without accents and the difference of letter case: for comparing, never for showing."""
     return "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c)).casefold()
 
 
@@ -20,7 +21,7 @@ def _key_token(token: str) -> str:
 
 def dedup_key(name, brand) -> str:
     core = strip_brand_from_name(name, brand) or (name or "")
-    s = _fold(f"{brand or ''} {core}")
+    s = fold(f"{brand or ''} {core}")
     s = _PACK.sub(" ", s)
     s = s.replace(",", ".")
     s = _KEEP.sub(" ", s)
@@ -41,11 +42,11 @@ def strip_pack_size(name):
 def strip_brand_from_name(name, brand):
     if not name or not brand:
         return name
-    brand_tokens = {_fold(t) for t in re.split(r"\s+", brand.strip()) if t}
+    brand_tokens = {fold(t) for t in re.split(r"\s+", brand.strip()) if t}
     if not brand_tokens:
         return name
     parts = [p for p in re.split(r"\s+", name.strip()) if p]
-    folded = [_fold(p.strip(" -–—·,.")) for p in parts]
+    folded = [fold(p.strip(" -–—·,.")) for p in parts]
     if not brand_tokens.issubset(set(folded)):
         return name
     kept = [p for p, f in zip(parts, folded) if f not in brand_tokens]

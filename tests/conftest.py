@@ -67,6 +67,7 @@ class FakeDatabase:
         self.aliases = {}
         self.shares = {}
         self.recipe_images = {}
+        self.emoji_picks = {}
         self.moved = set()
 
     def _check(self):
@@ -116,6 +117,15 @@ class FakeDatabase:
         self._check()
         self.aliases[query_norm] = {"slug": slug, "found": found, "created_at": datetime.now(timezone.utc)}
 
+    async def get_emoji_pick(self, question_key):
+        self._check()
+        row = self.emoji_picks.get(question_key)
+        return dict(row) if row else None
+
+    async def set_emoji_pick(self, question_key, emoji, prompt_version):
+        self._check()
+        self.emoji_picks[question_key] = {"emoji": emoji, "prompt_version": prompt_version}
+
     async def create_share(self, token, owner_uid, v, payload_json, expires_at):
         self._check()
         self.shares[token] = {
@@ -124,7 +134,8 @@ class FakeDatabase:
 
     async def get_share(self, token):
         self._check()
-        return self.shares.get(token)
+        row = self.shares.get(token)
+        return row and {field: row[field] for field in ("token", "v", "payload", "expires_at")}
 
     async def delete_shares_for_owner(self, owner_uid):
         self._check()
@@ -173,13 +184,23 @@ class FakeDatabase:
 
 
 class FakeGemini:
-    """Answers by exact query or barcode; anything else is `found: false`. An exception as answer is raised."""
+    """Answers by exact query or barcode; anything else is `found: false`. An exception as answer is raised.
+
+    To app/emoji.py it answers by the whole text of a question: `picks[text]` is an emoji or None, which it puts into the
+    form, a dict, which it sends as it is, or an exception, which it raises. A question that is not in `picks` gets
+    "none". In a test that described any question it also fails that test afterwards (`every_question_was_described`):
+    such a test is about the emoji, and a question written another way than it expects must not pass as "none"."""
+
+    undescribed = []  # of every FakeGemini of the test that runs
 
     def __init__(self):
         self.enabled = True
         self.answers = {}
+        self.picks = {}
         self.delay = 0.0
+        self.pick_delay = 0.0
         self.calls = []
+        self.questions = []
 
     async def _answer(self, query):
         self.calls.append(query)
@@ -195,6 +216,17 @@ class FakeGemini:
 
     async def lookup_barcode(self, ean):
         return await self._answer(ean)
+
+    async def emoji_answer(self, question):
+        self.questions.append(question)
+        if self.pick_delay:
+            await asyncio.sleep(self.pick_delay)
+        if self.picks and question not in self.picks:
+            self.undescribed.append(question)
+        answer = self.picks.get(question)
+        if isinstance(answer, Exception):
+            raise answer
+        return as_json(answer if isinstance(answer, dict) else {"what": "something", "emoji": answer})
 
 
 class Api:
@@ -247,16 +279,23 @@ def upstreams(monkeypatch):
 @pytest.fixture
 def db(monkeypatch):
     fake = FakeDatabase()
-    monkeypatch.setattr(main, "db", fake)
-    monkeypatch.setattr(main.lookup, "db", fake)
+    for owner in (main, main.lookup, main.picker):
+        monkeypatch.setattr(owner, "db", fake)
     return fake
+
+
+@pytest.fixture(autouse=True)
+def every_question_was_described():
+    FakeGemini.undescribed.clear()
+    yield
+    assert FakeGemini.undescribed == [], "questions about an emoji that no test described"
 
 
 @pytest.fixture
 def gemini(monkeypatch):
     fake = FakeGemini()
-    monkeypatch.setattr(main, "gemini", fake)
-    monkeypatch.setattr(main.lookup, "gemini", fake)
+    for owner in (main, main.lookup, main.picker):
+        monkeypatch.setattr(owner, "gemini", fake)
     return fake
 
 

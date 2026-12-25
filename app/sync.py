@@ -124,6 +124,10 @@ class Server:
     def __init__(self, pool, apple, photos, new_id=uuid.uuid4, new_secret=sessions.new_secret):
         self.pool, self.apple, self.photos = pool, apple, photos
         self.new_id, self.new_secret = new_id, new_secret
+        # Called with the id of the user once a change or a copy that wrote a product or a recipe is committed.
+        # app/backfill.py listens and chooses their emoji later. `fill` never calls it: what the service writes by
+        # itself starts nothing.
+        self.food_changed = lambda user_id: None
 
     async def every_night(self):
         async with self.pool.acquire() as db:
@@ -153,6 +157,8 @@ class Server:
             revision = await self.raise_revision(db, user.user_id)
             await db.execute("INSERT INTO applied_changes (user_id, change_id, revision) VALUES ($1, $2, $3)",
                              user.user_id, change_id, revision)
+        if _has_food(change.get("inserts", {}), change.get("updates", {})):
+            self.food_changed(user.user_id)
         return 200, {"revision": revision}
 
     @answered
@@ -211,7 +217,10 @@ class Server:
             revision = max(user.revision, *merged.values()) + 1
             await db.execute("UPDATE users SET revision = $2, lineage = $3 WHERE id = $1",
                              user.user_id, revision, json.dumps(merged))
-            return 200, await self._dataset(db, sessions.Session(user.user_id, revision, merged), current, contract)
+            dataset = await self._dataset(db, sessions.Session(user.user_id, revision, merged), current, contract)
+        if _has_food(rows):
+            self.food_changed(user.user_id)
+        return 200, dataset
 
     # -- the account -------------------------------------------------------------------------------------------------
 
@@ -275,10 +284,13 @@ class Server:
         """What the service adds to rows of a user by itself, as app/backfill.py does. `fills` is [(table, id, was, now)]
         with the names of tables.py; `was` and `now` are {field: value}. A row is written only while it is as `was`: one
         that was edited or deleted meanwhile, or that the schema refuses as `now`, is left alone. Says for each fill
-        whether it was written. The phones hear of it as of any change: the revision is one higher, so they download."""
+        whether it was written. The phones hear of it as of any change: the revision is one higher, so they download.
+        Nothing is written to an account that came back from a backup until a phone wrote to it: a step of the revision
+        would hide from its phones that they may hold more than the backup, and they would download over it."""
         written = []
         async with self.pool.acquire() as db, db.transaction():
-            if not await db.fetchval("SELECT true FROM users WHERE id = $1 FOR UPDATE", user_id):
+            user = await db.fetchrow("SELECT revision, lineage FROM users WHERE id = $1 FOR UPDATE", user_id)
+            if not user or _restored_from(sessions.Session(user_id, user["revision"], json.loads(user["lineage"]))):
                 return [False] * len(fills)
             for table, key, was, now in fills:
                 require(set(was) | set(now) <= set(COLUMNS[table]) - {KEY[table], "ingredients"} - IMMUTABLE)
@@ -489,6 +501,11 @@ class Server:
         if contract < CONTRACT:
             data = {table: [as_known(table, row, contract) for row in data[table]] for table in known_tables(contract)}
         return {"epoch": epoch, "revision": user.revision, "lineage": user.lineage, "data": data}
+
+
+def _has_food(*sections):
+    """Whether one of these {table: rows} holds a product or a recipe."""
+    return any(section.get(table) for section in sections for table in ("foods", "recipes"))
 
 
 def _plain(value):

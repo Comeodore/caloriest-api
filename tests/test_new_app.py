@@ -54,7 +54,7 @@ def running(in_database, fake, photo_folder, upstreams, gemini, monkeypatch):
             url = database(await pool.fetchval("SELECT current_database()"))
             db = Database(f"{url}?role=caloriest_api", 5)
             await db.connect()
-            for owner in (main, main.lookup):
+            for owner in (main, main.lookup, main.picker):
                 monkeypatch.setattr(owner, "db", db)
             monkeypatch.setattr(main.server, "pool", await service_pool(url, min_size=1, max_size=4))
             monkeypatch.setattr(main.server, "apple", fake.service())
