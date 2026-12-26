@@ -17,6 +17,7 @@ built for in the header X-Caloriest-Contract, and the server speaks that version
     a screen does, so an older app always gets a value it knows.
 What an older app loses for good, by rule: a whole copy it gives back after a restore has defaults for newer fields and
 the older value for a newer one; and an entry it edits keeps the older value it was shown.
+  * COMPUTED: a field that the server makes from other rows and never stores. An app sends what it was sent, and it is ignored.
   * ADDED_TABLES: a table that came later, with the fields that refer to the KEY of another one. An older app never hears of
     it. When it deletes a row that such a table refers to, or gives a copy back without that row, the rows that refer to it
     go too; every other one stays.
@@ -30,10 +31,14 @@ import re
 
 NUMBER_1, NUMBER_3 = 1, 3  # digits after the point; a value with more is refused, never rounded
 
-CONTRACT = 2
+CONTRACT = 3
 OLDEST = 2  # an older app hears 426: it keeps everything and asks for the update
 ADDED = {}  # (table, field): (the version that brought it, the default)
 REMOVED = {}  # (table, field): (the first version without it, what an older app is sent)
+COMPUTED = {  # (table, field): (the version that brought it, its kind, the value of a row that an app makes)
+    ("recipes", "isReceived"): (3, "bool", False),  # it follows a recipe of somebody else, and only that person changes it
+    ("recipes", "authorName"): (3, "text", None),  # of that person, when there is a name
+}
 ADDED_TABLES = {}  # table: (the version that brought it, {field: the table it refers to})
 ADDED_VALUES = {}  # (table, field): {value: (the version that brought it, what an older app is sent, or None for itself)}
 
@@ -88,15 +93,22 @@ def known_tables(version):
     return [table for table in INSERT_ORDER if ADDED_TABLES.get(table, (0,))[0] <= version]
 
 
+def computed(table):
+    return {name: (since, kind, value) for (of, name), (since, kind, value) in COMPUTED.items() if of == table}
+
+
 def known_fields(table, version):
     """The names of the fields that an app of this version sends and gets."""
     names = {name for name in COLUMNS[table] if ADDED.get((table, name), (0,))[0] <= version}
+    names |= {name for name, (since, _, _) in computed(table).items() if since <= version}
     return names | {name for (of, name), (gone, _) in REMOVED.items() if of == table and version < gone}
 
 
 def upgraded(table, row, version, whole):
     """A row, or a part of one, that an app of an older version wrote, in the newest one."""
-    new = {name: value for name, value in row.items() if name in COLUMNS[table]}
+    new = {name: value for name, value in row.items() if name in COLUMNS[table] or (table, name) in COMPUTED}
+    if whole:
+        new |= {name: value for name, (since, _, value) in computed(table).items() if since > version}
     for (of, name), (since, default) in ADDED.items():
         if of == table and since > version and (
                 whole or any(name in group and group & set(row) for group in GROUPS.get(table, []))):
@@ -107,9 +119,9 @@ def upgraded(table, row, version, whole):
 def as_known(table, row, version):
     """A row of the newest version as an app of an older one gets it."""
     known = {}
-    for name in [*COLUMNS[table], *(name for of, name in REMOVED if of == table)]:
+    for name in [*COLUMNS[table], *computed(table), *(name for of, name in REMOVED if of == table)]:
         if name in known_fields(table, version):
-            value = row[name] if name in COLUMNS[table] else REMOVED[table, name][1]
+            value = row[name] if name in row else REMOVED[table, name][1]
             since, older = ADDED_VALUES.get((table, name), {}).get(value, (0, None)) if isinstance(value, str) else (0, None)
             known[name] = older if since > version and older is not None else value
     return known

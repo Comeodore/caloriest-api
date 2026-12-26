@@ -25,6 +25,8 @@ The order of the checks is part of the protocol: contract, session, epoch, chang
     426 app_too_old                  the phone keeps everything, stops, and asks for the update of the app
     503 unavailable, 5xx, no answer  nothing is wrong with the request: the phone tries it again later
 
+    Shared recipes (app/following.py):  422 refused, received_recipe or received_product: a change of a recipe that follows
+                  somebody else's. 404 not_found: a link that is old, or whose recipes are gone. 409 too_many_readers
     Signing in:   200 {"userId", "token", "localCopy"}; 401 apple_refused, 503 apple_unavailable, 422 refused
     Confirming:   200; 409 different_apple_account
     Deleting the account:   200 {"deleted", "appleRevoked"}; 401 reauth_required (confirm first, then repeat);
@@ -34,13 +36,16 @@ import functools
 import itertools
 import json
 import re
+import secrets
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import asyncpg
 
 from app import sessions
+from app.following import (MAX_READERS, RECEIVED, Again, Contents, Following, Line, add_line, contents, follow, lines_of, lock,
+                           lock_with_readers)
 from app.sessions import UUID_TEXT, Refused
 from app.tables import (ADDED_TABLES, COLUMNS, CONTRACT, DELETE_ORDER, GROUPS, INSERT_ORDER, KEY, OLDEST, REPLACED_BY_INSERT, as_known,
                         in_postgres, known_fields, known_tables, upgraded)
@@ -49,6 +54,14 @@ MAX_CHANGE_BYTES = 2_000_000
 MAX_CHANGE_ROWS = 5_000
 MAX_COPY_BYTES = 50_000_000
 MAX_TEXT = 60_000  # like the longest text of the schema
+MAX_INVITE_BYTES = 10_000
+MAX_INVITED = 15  # recipes in one link
+INVITED_FOR = timedelta(days=30)
+INVITE_TO = "INSERT INTO recipe_invite_items (token, author_id, author_recipe_id, position) VALUES ($1, $2, $3, $4)"
+
+NOTHING = Contents(None, [], {})
+# A write of these reaches the people who follow a recipe of the account: its rows, its products, the name of its author.
+PASSED_ON = {"foods", "recipes", "profiles"}
 
 # Set once, when the row is made.
 IMMUTABLE = {"createdAt"}
@@ -96,7 +109,12 @@ def answered(method):
     @functools.wraps(method)
     async def call(*args, **kwargs):
         try:
-            return await method(*args, **kwargs)
+            for _ in range(3):
+                try:
+                    return await method(*args, **kwargs)
+                except Again:
+                    continue
+            return 503, {"code": "unavailable"}
         except Refused as answer:
             return answer.status, answer.body
         except (asyncpg.IntegrityConstraintViolationError, asyncpg.DataError) as error:
@@ -132,6 +150,20 @@ class Server:
     async def every_night(self):
         async with self.pool.acquire() as db:
             await db.execute("DELETE FROM applied_changes WHERE applied_at < now() - interval '90 days'")
+            await db.execute("DELETE FROM recipe_invites WHERE expires_at < now()")
+            authors = [row["author_id"] for row in await db.fetch("SELECT DISTINCT author_id FROM followed_recipes ORDER BY 1")]
+        for author_id in authors:
+            await self.catch_up_with(author_id)
+
+    @answered
+    async def catch_up_with(self, author_id):
+        """What did not reach the people who follow: an older image ran for a while, or a write of their rows failed."""
+        async with self.pool.acquire() as db, db.transaction():
+            await lock_with_readers(db, author_id)
+            shared = await Following.look(db, self.photos, author_id)
+            await shared.pass_on()
+        await self.photos.remove(shared.lost_files)
+        return 200, {}
 
     # -- the three requests of the sync ------------------------------------------------------------------------------
 
@@ -142,6 +174,8 @@ class Server:
         change = parse(text, MAX_CHANGE_BYTES)
         change_id, epoch, base = self._envelope(change)
         async with self.pool.acquire() as db, db.transaction():
+            if passes_on := _names(change) & PASSED_ON:
+                await lock_with_readers(db, sessions.claimed_user(token))
             user, _ = await self._lock(db, token, epoch)
             # Before anything that can refuse: a change that was applied stays applied, whatever the rules are now.
             applied = await db.fetchval(
@@ -152,11 +186,22 @@ class Server:
                 raise Refused(409, "server_behind")
             if base < user.revision:
                 raise Refused(409, "stale", revision=user.revision)
+            shared = await Following.look(db, self.photos, user.user_id)
             await self._apply(db, user.user_id, change, contract)
             await db.execute("SET CONSTRAINTS ALL IMMEDIATE")
-            revision = await self.raise_revision(db, user.user_id)
+            await db.execute("SET CONSTRAINTS ALL DEFERRED")
+            more = await shared.check_received()
+            if user.restored_from:
+                await shared.catch_up()
+                more = True     # also a line that ended while the account could not be told
+            if passes_on:
+                await shared.pass_on()
+            await db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+            # Two steps when the phone does not know all that was written: it downloads, as after a change of somebody else.
+            revision = await self.raise_revision(db, user.user_id, 2 if more else 1)
             await db.execute("INSERT INTO applied_changes (user_id, change_id, revision) VALUES ($1, $2, $3)",
                              user.user_id, change_id, revision)
+        await self.photos.remove(shared.lost_files)
         if _has_food(change.get("inserts", {}), change.get("updates", {})):
             self.food_changed(user.user_id)
         return 200, {"revision": revision}
@@ -194,10 +239,11 @@ class Server:
         except Refused as answer:
             wrong = answer
         async with self.pool.acquire() as db, db.transaction():
+            await lock_with_readers(db, sessions.claimed_user(token))
             user, current = await self._lock(db, token, copy["epoch"])
             # Revision 0 is the empty account: every copy grew out of it.
             holds_it = any(revision == 0 or lineage.get(epoch, -1) >= revision
-                           for epoch, revision in _restored_from(user).items())
+                           for epoch, revision in user.restored_from.items())
             if not holds_it or max(lineage.values()) <= user.revision:
                 raise Refused(409, "replace_not_allowed")
             if wrong:
@@ -205,6 +251,9 @@ class Server:
             # The references of 50 MB are checked in one statement: over a second here, so more than the usual 5 may
             # be needed on a slow machine.
             await db.execute("SET LOCAL statement_timeout = '60s'")
+            shared = await Following.look(db, self.photos, user.user_id)
+            invited = await db.fetch(
+                "SELECT token, author_id, author_recipe_id, position FROM recipe_invite_items WHERE author_id = $1", user.user_id)
             for table in DELETE_ORDER + ["profiles"]:
                 if table in known_tables(contract):
                     await db.execute(f"DELETE FROM {in_postgres(table)} WHERE user_id = $1", user.user_id)
@@ -212,15 +261,133 @@ class Server:
             await self._insert(db, user.user_id, rows, contract)
             await self._release(db, user.user_id, contract)
             await db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+            await db.execute("SET CONSTRAINTS ALL DEFERRED")
+            await self._tie_again(db, shared, invited, data, contract)
+            await shared.pass_on()
+            await shared.catch_up()
+            await db.execute("SET CONSTRAINTS ALL IMMEDIATE")
             merged = {e: max(user.lineage.get(e, 0), lineage.get(e, 0)) for e in {**user.lineage, **lineage}}
             # Above everything in the lineage: this is what makes a second replace in the epoch impossible.
             revision = max(user.revision, *merged.values()) + 1
             await db.execute("UPDATE users SET revision = $2, lineage = $3 WHERE id = $1",
                              user.user_id, revision, json.dumps(merged))
             dataset = await self._dataset(db, sessions.Session(user.user_id, revision, merged), current, contract)
+        await self.photos.remove(shared.lost_files)
         if _has_food(rows):
             self.food_changed(user.user_id)
         return 200, dataset
+
+    @staticmethod
+    async def _tie_again(db, shared, invited, data, contract):
+        """The lines and invitations went with the rows that were replaced. They come back for the recipes that are still in the
+        list. The phone knows which ones it receives: one that became the user's own after the backup stays his own."""
+        visible = {recipe["id"] for recipe in data["recipes"] if recipe["inLibrary"] is True}
+        received = {recipe["id"] for recipe in data["recipes"] if contract < 3 or recipe["isReceived"] is True}
+        for line in shared.given + shared.received:
+            mine = str(line.author_recipe_id if line in shared.given else line.recipe_id)
+            if mine in visible and (line in shared.given or mine in received):
+                await add_line(db, line)
+        shared.received = [line for line in shared.received if str(line.recipe_id) in visible & received]
+        await db.executemany(INVITE_TO, [tuple(item) for item in invited if str(item["author_recipe_id"]) in visible])
+
+    # -- shared recipes ----------------------------------------------------------------------------------------------
+
+    @answered
+    async def invite(self, token, text):
+        """POST /v1/recipe-invite {"recipeIds"}. A link to recipes in the list of the caller, for whoever gets it. A received one
+        leads to the recipe of its author."""
+        asked = parse(text, MAX_INVITE_BYTES)
+        try:
+            ids = asked["recipeIds"]
+            require(set(asked) == {"recipeIds"} and isinstance(ids, list) and 1 <= len(ids) <= MAX_INVITED and len(set(ids)) == len(ids))
+            require(all(isinstance(key, str) and UUID_TEXT.fullmatch(key) for key in ids))
+        except (KeyError, TypeError, ValueError):
+            raise refused("recipeIds")
+        ids, invite = [uuid.UUID(key) for key in ids], secrets.token_urlsafe(16)
+        async with self.pool.acquire() as db, db.transaction():
+            user = await sessions.lock_session(db, token)
+            sources = {row["id"]: (row["author_id"], row["author_recipe_id"]) for row in await db.fetch(
+                "SELECT r.id, coalesce(l.author_id, r.user_id) AS author_id, coalesce(l.author_recipe_id, r.id) AS author_recipe_id"
+                " FROM recipes r LEFT JOIN followed_recipes l ON (l.user_id, l.recipe_id) = (r.user_id, r.id)"
+                " WHERE r.user_id = $1 AND r.id = ANY($2) AND r.in_library", user.user_id, ids)}
+            if len(sources) != len(ids):
+                raise Refused(404, "not_found")
+            await db.execute("INSERT INTO recipe_invites (token, user_id, expires_at) VALUES ($1, $2, now() + $3::interval)",
+                             invite, user.user_id, INVITED_FOR)
+            await db.executemany(INVITE_TO, [(invite, *sources[key], position) for position, key in enumerate(ids)])
+        return 200, {"token": invite}
+
+    @answered
+    async def invitation(self, token, invite, contract=CONTRACT):
+        """GET /v1/recipe-invite/{token}. What the link invites to, as rows of the caller would be, so that the phone counts the
+        numbers as for any recipe. The ids are made up for this answer; the photo is still the author's."""
+        async with self.pool.acquire() as db, db.transaction(isolation="repeatable_read", readonly=True):
+            user = await sessions.authenticate(db, token)
+            recipes = await self._invited(db, invite)
+            names = {row["user_id"]: row["display_name"] for row in await db.fetch(
+                "SELECT user_id, display_name FROM profiles WHERE user_id = ANY($1)", [author_id for author_id, _ in recipes])}
+            has = {(line.author_id, line.author_recipe_id) for line in await lines_of(db, "user_id", user.user_id)}
+            now = await contents(db, recipes)
+        made_up = Line(uuid.uuid5(uuid.NAMESPACE_URL, invite), user.user_id, None, None, None, datetime.now(timezone.utc))
+        answer = []
+        for author_id, key in recipes:
+            of = now[author_id, key]
+            recipe = {**of.recipe, "id": made_up.own(key), "created_at": made_up.created_at}
+            foods = [{**food, "id": made_up.own(food_id), "in_library": False, "last_used_in_recipe_at": None,
+                      "created_at": made_up.created_at} for food_id, food in of.foods.items()]
+            answer.append({
+                "state": "yours" if author_id == user.user_id else "added" if (author_id, key) in has else "new",
+                "recipe": as_known("recipes", {
+                    **{column: _plain(recipe[in_postgres(column)]) for column in COLUMNS["recipes"] if column != "ingredients"},
+                    "ingredients": [{"id": str(made_up.own(line)), "foodId": str(made_up.own(food)), "grams": float(grams)}
+                                    for line, food, grams in of.ingredients],
+                    "isReceived": True, "authorName": names.get(author_id)}, contract),
+                "foods": [as_known("foods", {column: _plain(food[in_postgres(column)]) for column in COLUMNS["foods"]}, contract)
+                          for food in foods]})
+        return 200, {"recipes": answer}
+
+    @answered
+    async def accept(self, token, invite):
+        """POST /v1/recipe-invite/{token}/accept. The caller receives every recipe of the link that is not his own and that he does not
+        have yet; a repeat adds nothing. The phone synced just before: after a restore from a backup that is what makes a step of
+        the revision safe."""
+        async with self.pool.acquire() as db, db.transaction():
+            authors = {author_id for author_id, _ in await self._invited(db, invite)}
+            await lock(db, sessions.claimed_user(token), authors)   # the authors too: one may be saving
+            user = await sessions.lock_session(db, token)
+            recipes = await self._invited(db, invite)
+            mine = {(user.user_id, key): key for author_id, key in recipes if author_id == user.user_id} | {
+                (line.author_id, line.author_recipe_id): line.recipe_id for line in await lines_of(db, "user_id", user.user_id)}
+            now = await contents(db, recipes)
+            new = [each for each in recipes if each not in mine]
+            for author_id, key in new:
+                if await db.fetchval("SELECT count(*) FROM followed_recipes WHERE author_id = $1 AND author_recipe_id = $2",
+                                     author_id, key) >= MAX_READERS:
+                    raise Refused(409, "too_many_readers")
+                line_id = self.new_id()
+                line = Line(line_id, user.user_id, uuid.uuid5(line_id, str(key)), author_id, key, datetime.now(timezone.utc))
+                await follow(db, self.photos, line, now[author_id, key], NOTHING)
+                await add_line(db, line)
+                mine[author_id, key] = line.recipe_id
+            shared = await Following.look(db, self.photos, user.user_id)
+            if new and user.restored_from:
+                await shared.catch_up()
+            await db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+            if new:
+                await self.raise_revision(db, user.user_id)
+        await self.photos.remove(shared.lost_files)
+        return 200, {"recipeIds": [str(mine[each]) for each in recipes]}
+
+    @staticmethod
+    async def _invited(db, invite):
+        """[(author, recipe)] of what is still in the list of its author. The answer is the same for a link that never was."""
+        rows = await db.fetch(
+            "SELECT i.author_id, i.author_recipe_id FROM recipe_invites v JOIN recipe_invite_items i ON i.token = v.token"
+            " JOIN recipes r ON (r.user_id, r.id) = (i.author_id, i.author_recipe_id)"
+            " WHERE v.token = $1 AND v.expires_at > now() AND r.in_library ORDER BY i.position", invite)
+        if not rows:
+            raise Refused(404, "not_found")
+        return [(row["author_id"], row["author_recipe_id"]) for row in rows]
 
     # -- the account -------------------------------------------------------------------------------------------------
 
@@ -247,7 +414,7 @@ class Server:
     @answered
     async def delete_account(self, token):
         """DELETE /v1/account."""
-        return 200, await sessions.delete_account(self.pool, self.apple, token, self.photos)
+        return 200, await sessions.delete_account(self.pool, self.apple, token, self.photos, lock_with_readers)
 
     @answered
     async def add_photo(self, token, data=b""):
@@ -276,9 +443,9 @@ class Server:
             await self.photos.remove([photo_id])
         return 200, {"deleted": bool(mine)}
 
-    async def raise_revision(self, db, user_id):
+    async def raise_revision(self, db, user_id, steps=1):
         """Every transaction that writes a synced row of a user, an import too: lock the user row first, this last."""
-        return await db.fetchval("UPDATE users SET revision = revision + 1 WHERE id = $1 RETURNING revision", user_id)
+        return await db.fetchval("UPDATE users SET revision = revision + $2 WHERE id = $1 RETURNING revision", user_id, steps)
 
     async def fill(self, user_id, fills):
         """What the service adds to rows of a user by itself, as app/backfill.py does. `fills` is [(table, id, was, now)]
@@ -286,12 +453,15 @@ class Server:
         that was edited or deleted meanwhile, or that the schema refuses as `now`, is left alone. Says for each fill
         whether it was written. The phones hear of it as of any change: the revision is one higher, so they download.
         Nothing is written to an account that came back from a backup until a phone wrote to it: a step of the revision
-        would hide from its phones that they may hold more than the backup, and they would download over it."""
+        would hide from its phones that they may hold more than the backup, and they would download over it. A received
+        recipe and its products are written by app/following.py alone; what is filled at the author reaches them."""
         written = []
         async with self.pool.acquire() as db, db.transaction():
+            await lock_with_readers(db, user_id)
             user = await db.fetchrow("SELECT revision, lineage FROM users WHERE id = $1 FOR UPDATE", user_id)
-            if not user or _restored_from(sessions.Session(user_id, user["revision"], json.loads(user["lineage"]))):
+            if not user or sessions.Session(user_id, user["revision"], json.loads(user["lineage"])).restored_from:
                 return [False] * len(fills)
+            shared = await Following.look(db, self.photos, user_id)
             for table, key, was, now in fills:
                 require(set(was) | set(now) <= set(COLUMNS[table]) - {KEY[table], "ingredients"} - IMMUTABLE)
                 sets = ", ".join(f"{in_postgres(field)} = ${n}" for n, field in enumerate(now, 3))
@@ -300,11 +470,13 @@ class Server:
                     async with db.transaction():
                         written.append(bool(await db.fetchval(
                             f"UPDATE {in_postgres(table)} SET {sets} WHERE user_id = $1 AND {in_postgres(KEY[table])} = $2{same}"
-                            " RETURNING true", user_id, key, *now.values(), *was.values())))
+                            f" AND id NOT IN ({RECEIVED[table]}) RETURNING true", user_id, key, *now.values(), *was.values())))
                 except (asyncpg.IntegrityConstraintViolationError, asyncpg.DataError):
                     written.append(False)
             if any(written):
+                await shared.pass_on()
                 await self.raise_revision(db, user_id)
+        await self.photos.remove(shared.lost_files)
         return written
 
     # -- checks ------------------------------------------------------------------------------------------------------
@@ -327,7 +499,7 @@ class Server:
     async def _check_epoch(db, user, epoch, only_if_given=False):
         current = str(await db.fetchval("SELECT epoch FROM server_state"))
         if epoch != current and not (only_if_given and epoch is None):
-            raise Refused(409, "epoch_changed", epoch=current, restoredFrom=_restored_from(user))
+            raise Refused(409, "epoch_changed", epoch=current, restoredFrom=user.restored_from)
         return current
 
     # -- writing -----------------------------------------------------------------------------------------------------
@@ -497,10 +669,22 @@ class Server:
             lists[str(row["recipe_id"])].append(
                 {"id": str(row["id"]), "foodId": str(row["food_id"]), "grams": float(row["grams"])})
         for recipe in data["recipes"]:
-            recipe["ingredients"] = lists[recipe["id"]]
+            recipe |= {"ingredients": lists[recipe["id"]], "isReceived": False, "authorName": None}
+        following = {str(row["recipe_id"]): row["display_name"] for row in await db.fetch(
+            "SELECT l.recipe_id, p.display_name FROM followed_recipes l LEFT JOIN profiles p ON p.user_id = l.author_id"
+            " WHERE l.user_id = $1", user.user_id)}
+        for recipe in data["recipes"]:
+            if recipe["id"] in following:
+                recipe |= {"isReceived": True, "authorName": following[recipe["id"]]}
         if contract < CONTRACT:
             data = {table: [as_known(table, row, contract) for row in data[table]] for table in known_tables(contract)}
         return {"epoch": epoch, "revision": user.revision, "lineage": user.lineage, "data": data}
+
+
+def _names(change):
+    """The tables that a change names, before anything of it was checked."""
+    sections = (change.get(name) for name in ("inserts", "updates", "deletes"))
+    return {table for section in sections if isinstance(section, dict) for table in section}
 
 
 def _has_food(*sections):
@@ -516,8 +700,3 @@ def _plain(value):
     if isinstance(value, (date, uuid.UUID)):
         return str(value)
     return value
-
-
-def _restored_from(user):
-    """The states this copy came back as, or nothing once anything was written in the current epoch."""
-    return {epoch: revision for epoch, revision in user.lineage.items() if revision == user.revision}

@@ -140,6 +140,10 @@ class FakeDatabase:
         row = self.shares.get(token)
         return row and {field: row[field] for field in ("token", "v", "payload", "expires_at")}
 
+    async def invite_exists(self, token):
+        self._check()
+        return False
+
     async def delete_shares_for_owner(self, user_id):
         self._check()
         mine = [t for t, s in self.shares.items() if s["user_id"] == user_id]
@@ -308,7 +312,7 @@ class Phone:
 
     def __init__(self, client, fake, person):
         self.client, self.fake, self.person = client, fake, person
-        self.headers = {"X-Caloriest-Contract": "2"}
+        self.headers = {"X-Caloriest-Contract": "3"}
 
     def sheet(self, person=None):
         return dict(zip(("identityToken", "code", "nonce"), self.fake.sheet(person or self.person)))

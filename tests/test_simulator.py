@@ -39,5 +39,6 @@ def test_a_phone_and_the_server_stay_equal(template):
     assert sorted(failure for found, _ in results for failure in found) == []
     if RUNS >= 400:     # a run in which nothing of it happens proves nothing
         for name in ("answers lost", "requests lost", "requests duplicated", "kills inside a step", "restores", "copies given back", "links",
-                     "accounts deleted", "links repeated by hand", "deletions repeated by hand", "phones that kept a copy nobody knows"):
+                     "accounts deleted", "links repeated by hand", "deletions repeated by hand", "phones that kept a copy nobody knows",
+                     "recipes received", "recipes shared on", "receivers who got a change", "recipes that became the receiver's own"):
             assert counts[name], name

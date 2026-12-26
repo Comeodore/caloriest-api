@@ -47,6 +47,7 @@ def entry(food_id):
 def recipe(food_id):
     return {"id": str(uuid.uuid4()), "inLibrary": True, "name": "Soup", "description": None, "emoji": None,
             "photoId": None, "isLiquid": False, "cookedWeightG": 250.5, "createdAt": "2026-01-01T00:00:00.123Z",
+            "isReceived": False, "authorName": None,
             "ingredients": [{"id": str(uuid.uuid4()), "foodId": food_id, "grams": 33.3}]}
 
 
@@ -532,7 +533,7 @@ def test_answers(on_a_server, case):
     on_a_server(case)
 
 
-@pytest.mark.parametrize("contract, answer", [(1, (426, {"code": "app_too_old", "oldest": 2})), (3, (503, {"code": "unavailable"}))])
+@pytest.mark.parametrize("contract, answer", [(1, (426, {"code": "app_too_old", "oldest": 2})), (4, (503, {"code": "unavailable"}))])
 def test_another_contract(on_a_server, contract, answer):
     async def case(server, pool):
         client = await Client(server, pool).start()

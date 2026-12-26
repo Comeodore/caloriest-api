@@ -30,7 +30,7 @@ from app.photos import Photos
 from app.sessions import Refused, Session, own_token
 from app.shares import RecipeShare, parse_share
 from app.silpo import SilpoClient
-from app.sync import MAX_CHANGE_BYTES, MAX_COPY_BYTES, Server, check_contract, connect, parse, refused
+from app.sync import MAX_CHANGE_BYTES, MAX_COPY_BYTES, MAX_INVITE_BYTES, Server, check_contract, connect, parse, refused
 from app.tables import OLDEST
 from app.varus import VarusClient
 from app.zakaz import ZakazClient
@@ -366,7 +366,10 @@ async def create_recipe_share(request: Request, writer: Writer = Depends(current
 
 @app.get("/v1/recipe-share/{token}")
 async def get_recipe_share(token: str):
+    """The snapshots of builds that speak contract 2. For a link of a newer one such a build says "Update Caloriest"."""
     row = await db.get_share(token)
+    if not row and await db.invite_exists(token):
+        return {"v": 2, "d": []}
     if not row:
         return JSONResponse({"found": False}, status_code=404)
     if row["expires_at"] <= datetime.now(timezone.utc):
@@ -510,6 +513,21 @@ async def replace(request: Request, token: str = Depends(checked_token), contrac
     return _answer(await server.replace(token, await _text(request, MAX_COPY_BYTES, status=413), contract))
 
 
+@app.post("/v1/recipe-invite")
+async def invite(request: Request, token: str = Depends(checked_token)):
+    return _answer(await server.invite(token, await _text(request, MAX_INVITE_BYTES)))
+
+
+@app.get("/v1/recipe-invite/{invite_token}")
+async def invitation(invite_token: str, token: str = Depends(checked_token), contract: int = Depends(sync_contract)):
+    return _answer(await server.invitation(token, invite_token, contract))
+
+
+@app.post("/v1/recipe-invite/{invite_token}/accept")
+async def accept_invitation(invite_token: str, token: str = Depends(checked_token)):
+    return _answer(await server.accept(token, invite_token))
+
+
 async def _proof(request: Request) -> Tuple[Tuple[str, str, str], dict]:
     asked = parse(await _text(request, MAX_SIGN_IN_BYTES, status=413), MAX_SIGN_IN_BYTES)
     proof = tuple(asked.get(name) for name in ("identityToken", "code", "nonce")) if isinstance(asked, dict) else ()
@@ -557,6 +575,6 @@ async def recipe_share_landing(token: str):
 </style></head>
 <body><div class="card">
   <h1>Open in Caloriest</h1>
-  <p>This is a shared recipe. Open it in the Caloriest app to add it to your library.</p>
+  <p>This is a shared recipe. Open it in the Caloriest app.</p>
   <a href="https://apps.apple.com/app/caloriest">Get Caloriest</a>
 </div></body></html>"""

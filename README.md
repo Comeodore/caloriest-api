@@ -37,9 +37,10 @@ user searches or scans.
 
 ## Contract
 
-An app that sends `X-Caloriest-Contract: 2` gets VARUS products, and a `defaultServingG` only when it is a
+An app that sends `X-Caloriest-Contract: 2` or higher gets VARUS products, and a `defaultServingG` only when it is a
 real serving. Without the header the answers are those that apps released before December 2026 can read: they
-fail on an unknown `source`, so VARUS is not even asked for them. New fields are added for both.
+fail on an unknown `source`, so VARUS is not even asked for them. New fields are added for both. For the sync the number is
+the version of `app/tables.py`: contract 3 knows received recipes, and contract 2 is still served.
 
 ## Routes
 
@@ -55,18 +56,24 @@ elsewhere: it hears 426 `app_too_old` on every route.
 | `GET /v1/ai?q=&refresh=` | a dish of a restaurant, else Gemini by name; answers are kept, `refresh=true` asks again |
 | `GET /v1/image/{slug}` | product photo, public, kept on disk |
 
-User data needs the bearer token of its owner; reading a shared recipe or a photo needs only its address.
+User data needs the bearer token of its owner; reading a photo or a snapshot of an older app needs only its address.
 
 | Route | Answer |
 |---|---|
-| `POST /v1/recipe-share`, `GET /v1/recipe-share/{token}`, `DELETE /v1/recipe-share` | recipes shared for 30 days |
+| `POST /v1/recipe-invite` | a link to recipes in the list of the caller, received ones too, for 30 days |
+| `GET /v1/recipe-invite/{token}`, `POST /v1/recipe-invite/{token}/accept` | what the link invites to; the caller receives it |
+| `POST /v1/recipe-share`, `GET /v1/recipe-share/{token}`, `DELETE /v1/recipe-share` | snapshots of apps with contract 2, for 30 days |
 | `POST /v1/recipe-image`, `GET`/`DELETE /v1/recipe-image/{id}`, `DELETE /v1/recipe-image` | recipe photos, JPEG, 5 MB, 500 per user |
-| `POST /v1/recipe-image/{id}/copy` | the caller's own copy of a photo, for an imported recipe |
+| `POST /v1/recipe-image/{id}/copy` | the caller's own copy of a photo, for a recipe that an app with contract 2 imports |
 | `DELETE /v1/account` | deletes everything of the caller; needs a sign-in from the last 10 minutes |
 
 Errors are JSON with a stable `error` or `reason`: `unauthorized`, `rate_limited`
 (with `Retry-After`), `sources_unavailable`, `unavailable`, `timeout`, `invalid_payload`, `payload_too_large`,
 `no_macros` (with the name and what else is known).
+
+A shared recipe is one recipe that several people see. Whoever received it has rows of his own, and `app/following.py` writes
+them in the transaction of the author's change; only the author changes it. When the author deletes it or leaves, it becomes
+the receiver's own.
 
 The accounts and the sync. `app/sync.py` lists every request and answer; `tests/phone.py` is the
 other side of it.
@@ -115,7 +122,8 @@ emoji nor a picture. A recipe always has the emoji chosen for its name and main 
 no app lets the user choose it, so one that arrives with another emoji, or is renamed, is corrected. The job looks at
 an account `BACKFILL_AFTER_CHANGE_SECONDS` after a phone wrote a product or a recipe of it, and at all of them once a
 night. A row is written only while it is still as the job read it, and the revision of its account goes up, so the
-phones download it like any other change. It never changes a number. After a restore from a backup it writes nothing
+phones download it like any other change. It never changes a number, and leaves received recipes alone: they have what
+their author has. After a restore from a backup it writes nothing
 to an account until a phone wrote to it. An account that cannot be read is an error of the run, which goes on.
 
 `POST /v1/backfill/emoji?force=true` gives every product without a picture the chosen emoji too, whatever it has; the

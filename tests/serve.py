@@ -27,7 +27,7 @@ os.environ["RECIPE_IMAGE_DIR"] = tempfile.mkdtemp()
 os.environ["BACKFILL_START_HOUR"] = os.environ["BACKFILL_END_HOUR"] = "0"  # no nightly job
 
 from app import main, sessions, sync  # noqa: E402
-from app.tables import OLDEST, empty_change  # noqa: E402
+from app.tables import empty_change  # noqa: E402
 from fake_apple import TrustingApple  # noqa: E402
 from simulator import restored  # noqa: E402
 
@@ -83,7 +83,7 @@ async def answer(path, body):
             async with operator.acquire() as db:
                 async with db.transaction():
                     await db.execute("INSERT INTO users (id, email, revision) VALUES ($1, 'test@example.com', 1)", target)
-                    await server._apply(db, target, {**empty_change(), "inserts": wanted["data"]}, OLDEST)
+                    await server._apply(db, target, {**empty_change(), "inserts": wanted["data"]})
                 assert await link(db, uuid.UUID(wanted["source"]), target, lambda text, expected: True)
             return 200, {"userId": str(target)}
         case "/test/old-sign-in":

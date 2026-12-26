@@ -321,7 +321,8 @@ def test_a_recipe_always_has_the_choice_whatever_it_came_with(running):
             "id", "inLibrary", "name", "brand", "source", "catalogSlug", "hasImage", "emoji", "barcode", "isLiquid", "kcalPer100",
             "proteinPer100", "fatPer100", "carbsPer100", "servingG", "packageG", "lastUsedInRecipeAt", "createdAt"}
         assert {frozenset(row) for row in copy["data"]["recipes"]} == {frozenset((
-            "id", "inLibrary", "name", "description", "emoji", "photoId", "isLiquid", "cookedWeightG", "createdAt", "ingredients"))}
+            "id", "inLibrary", "name", "description", "emoji", "photoId", "isLiquid", "cookedWeightG", "createdAt", "ingredients",
+            "isReceived", "authorName"))}
 
         # Every answer is kept, also the one that says none. The failure is not: the next run asks that one again.
         again = Gemini({dish("Курка по-домашньому", part): "🍗"})
@@ -890,7 +891,7 @@ def test_an_account_that_came_back_from_a_backup_is_left_alone_until_a_phone_wro
         hers = {"epoch": anna.epoch, "lineage": {old: 3}, "data": {**empty, "foods": [soup, bread]}}
         given = await anna.ask("POST", "/v1/data", 200, json=hers)
         assert (await downloaded(boris, known=0))[1] == 1
-        assert await boris.change(base=1, inserts=WEIGHT) == {"revision": 2}
+        assert await boris.change(base=1, inserts=WEIGHT) == {"revision": 3}  # the first one after a restore: his phone looks again
 
         summary = await emoji_job(gemini).run()
 
@@ -898,8 +899,8 @@ def test_an_account_that_came_back_from_a_backup_is_left_alone_until_a_phone_wro
         rows, revision = await downloaded(anna, known=given["revision"])
         assert revision == given["revision"] + 1
         assert {row["name"]: row["emoji"] for row in rows["foods"].values()} == {"Борщ": "🍲", "Хліб": "🍞"}
-        rows, revision = await downloaded(boris, known=2)
-        assert (rows["foods"][rice["id"]]["emoji"], revision) == ("🍚", 3)
+        rows, revision = await downloaded(boris, known=3)
+        assert (rows["foods"][rice["id"]]["emoji"], revision) == ("🍚", 4)
     running(scenario)
 
 

@@ -216,6 +216,10 @@ class Database:
             )
             return dict(row) if row else None
 
+    async def invite_exists(self, token: str) -> bool:
+        async with self._connection() as conn:
+            return await conn.fetchval("SELECT true FROM recipe_invites WHERE token = $1", token) or False
+
     async def delete_shares_for_owner(self, user_id: uuid.UUID) -> int:
         async with self._connection() as conn:
             result = await conn.execute("DELETE FROM recipe_shares WHERE user_id = $1", user_id)

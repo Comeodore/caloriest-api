@@ -50,6 +50,11 @@ class Session:
     revision: int
     lineage: dict = field(default_factory=dict, compare=False)
 
+    @property
+    def restored_from(self) -> dict:
+        """The states this copy came back as, or nothing once anything was written in the current epoch."""
+        return {epoch: revision for epoch, revision in self.lineage.items() if revision == self.revision}
+
 
 class SignedIn(NamedTuple):
     user_id: uuid.UUID
@@ -73,7 +78,7 @@ def token_hash(token: str) -> bytes:
     return hashlib.sha256(token.encode()).digest()
 
 
-def _claimed_user(token: str) -> uuid.UUID:
+def claimed_user(token: str) -> uuid.UUID:
     match = TOKEN.fullmatch(token)
     if not match:
         raise Refused(401, "invalid_token")
@@ -91,7 +96,7 @@ def own_token(authorization: Optional[str]) -> Optional[str]:
 
 async def authenticate(conn, token: str) -> Session:
     """For reading. Whoever writes calls lock_session in the transaction of the write."""
-    user_id = _claimed_user(token)
+    user_id = claimed_user(token)
     row = await conn.fetchrow(
         "SELECT u.revision, u.lineage FROM users u JOIN sessions s ON s.user_id = u.id"
         " WHERE u.id = $1 AND s.token_hash = $2", user_id, token_hash(token))
@@ -105,7 +110,7 @@ async def lock_session(conn, token: str) -> Session:
     sessions and locks users reads the session as it was before it began to wait, and lets an ended one through."""
     if not conn.is_in_transaction():
         raise RuntimeError("lock_session needs a transaction")
-    user_id = _claimed_user(token)
+    user_id = claimed_user(token)
     row = await conn.fetchrow(
         "SELECT revision, lineage, current_setting('transaction_isolation') AS isolation"
         " FROM users WHERE id = $1 FOR UPDATE", user_id)
@@ -224,7 +229,7 @@ async def confirm_session(pool, apple: Apple, token: str, identity_token: str, c
 async def sign_out(conn, token: str) -> None:
     """Safe to repeat. By hash, so a replaced phone cannot end the session of the new one. It waits for a change of
     this phone that is on its way, and a later one is refused."""
-    user_id = _claimed_user(token)
+    user_id = claimed_user(token)
     async with conn.transaction(isolation="read_committed"):
         await conn.execute("SELECT FROM users WHERE id = $1 FOR UPDATE", user_id)
         await conn.execute("DELETE FROM sessions WHERE user_id = $1 AND token_hash = $2", user_id, token_hash(token))
@@ -232,8 +237,13 @@ async def sign_out(conn, token: str) -> None:
 
 # -- deleting the account --------------------------------------------------------------------------------------------
 
-async def delete_account(pool, apple: Apple, token: str, photos: Photos) -> dict:
-    """The files aside, the COMMIT, the files, then Apple.
+async def _nobody_else(conn, user_id: uuid.UUID) -> None:
+    pass
+
+
+async def delete_account(pool, apple: Apple, token: str, photos: Photos, lock_first: Callable = _nobody_else) -> dict:
+    """The files aside, the COMMIT, the files, then Apple. `lock_first` takes the locks of every account that is written
+    (app/following.py), before that of the caller alone.
 
     Before the COMMIT everything can still be refused, and is undone: 503 deletion_incomplete, a repeat is safe. After it
     nothing is: a file that the disk keeps is deleted by the next sweep, and Apple comes last because it may take long and
@@ -244,6 +254,7 @@ async def delete_account(pool, apple: Apple, token: str, photos: Photos) -> dict
     try:
         async with pool.acquire() as conn:
             async with conn.transaction(isolation="read_committed"):
+                await lock_first(conn, claimed_user(token))
                 session = await lock_session(conn, token)
                 if not await conn.fetchval("SELECT signed_in_at > now() - $2::interval FROM sessions WHERE user_id = $1",
                                            session.user_id, RECENT_SIGN_IN):

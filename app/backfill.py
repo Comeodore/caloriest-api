@@ -17,12 +17,14 @@ import logging
 import time
 
 from app.emoji import product_question, recipe_question
+from app.following import RECEIVED
 from app.gemini import is_quota_error
 
 logger = logging.getLogger(__name__)
 
-_FOODS = "SELECT id, name, brand, emoji, has_image FROM foods WHERE user_id = $1 ORDER BY id"
-_RECIPES = "SELECT id, name, emoji FROM recipes WHERE user_id = $1 ORDER BY id"
+# Not the received ones: they have what their author has (app/following.py).
+_FOODS = f"SELECT id, name, brand, emoji, has_image FROM foods WHERE user_id = $1 AND id NOT IN ({RECEIVED['foods']}) ORDER BY id"
+_RECIPES = f"SELECT id, name, emoji FROM recipes WHERE user_id = $1 AND id NOT IN ({RECEIVED['recipes']}) ORDER BY id"
 _INGREDIENTS = """
     SELECT i.recipe_id, f.name, f.brand, i.grams, f.kcal_per_100 FROM recipe_ingredients i
     JOIN foods f ON (f.user_id, f.id) = (i.user_id, i.food_id) WHERE i.user_id = $1 ORDER BY i.recipe_id, i.position"""

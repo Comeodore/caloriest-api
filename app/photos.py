@@ -14,7 +14,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 import asyncpg
 
@@ -53,6 +53,15 @@ class Photos:
             half.write_bytes(data)
             half.replace(path)
         await asyncio.to_thread(write)
+
+    async def copy(self, photo_id: str, new_id: str) -> Optional[int]:
+        """Its size, or None when the file is not there."""
+        try:
+            data = await asyncio.to_thread(self.path_for(photo_id).read_bytes)
+        except FileNotFoundError:
+            return None
+        await self.write(new_id, data)
+        return len(data)
 
     async def set_aside(self, photo_ids: list[str]) -> None:
         """For a deletion, before its COMMIT: a file system cannot roll back. All of them or an OSError. A file that is not

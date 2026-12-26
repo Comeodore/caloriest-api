@@ -21,6 +21,7 @@ import asyncpg
 import phone as phone_module
 from accounts import finish_restore, link, service_pool
 from app import sync as server_module
+from app.following import Following, lock_with_readers
 from app.photos import Photos
 from app.sessions import Session
 from app.tables import INSERT_ORDER, OLDEST, REPLACED_BY_INSERT, empty_change, key_of
@@ -31,7 +32,8 @@ from link import LinkRefused
 TODAY = date(2026, 12, 23)
 PEOPLE = ["anna", "boris", "clara"]
 STORED = ["users", "sessions", "applied_changes", "recipe_images", "profiles", "daily_targets", "weights", "foods",
-          "recipes", "recipe_ingredients", "diary_entries", "account_links", "deleted_accounts"]
+          "recipes", "recipe_ingredients", "diary_entries", "account_links", "deleted_accounts", "followed_recipes",
+          "recipe_invites", "recipe_invite_items"]
 
 BAD_VALUES = [("diaryEntries", "grams", 0), ("foods", "kcalPer100", -1.0), ("weights", "kg", 900.0), ("recipes", "name", ""),
               ("foods", "name", "x\0y"), ("dailyTargets", "firstDay", "2199-01-01"), ("profiles", "heightCm", 12.345)]
@@ -108,14 +110,41 @@ def empty_rows():
     return {table: {} for table in INSERT_ORDER}
 
 
+def without(rows, ids):
+    return {key: row for key, row in rows.items() if key not in ids}
+
+
+class Followed:
+    """A recipe that somebody received, and what his rows must be, computed without app/following.py."""
+
+    def __init__(self, line, reader, recipe, author, source, made):
+        self.line, self.reader, self.recipe, self.author, self.source, self.made = line, reader, recipe, author, source, made
+
+    def own(self, key):
+        return str(uuid.uuid5(uuid.UUID(self.line), key))
+
+    def rows(self, author, photo):
+        """(recipe, products) of the receiver when the author has these rows."""
+        recipe = author["recipes"][self.source]
+        name = author["profiles"].get("", {}).get("displayName")
+        own = lambda row, **of: {**row, "id": self.own(row["id"]), "createdAt": self.made, **of}  # noqa: E731
+        foods = [own(author["foods"][item["foodId"]], inLibrary=False, lastUsedInRecipeAt=None) for item in recipe["ingredients"]]
+        return {**recipe, "id": self.recipe, "inLibrary": True, "createdAt": self.made, "photoId": photo, "isReceived": True, "authorName": name,
+                "ingredients": [{**item, "id": self.own(item["id"]), "foodId": self.own(item["foodId"])} for item in recipe["ingredients"]]
+                }, {food["id"]: food for food in foods}
+
+
 class Truth:
     """Every account, the past of every account, and the fate of every change a phone saved."""
 
     def __init__(self, internal_checks):
+        self.followed, self.counts = [], collections.Counter()
+        self.has_file = lambda photo: False
         self.accounts = {}  # user id -> Account
         self.owner = {}  # person -> user id
         self.epoch = None
         self.past = {}  # (user, epoch, revision) -> (rows, applied)
+        self.versions = collections.defaultdict(list)  # the same key -> every rows that it stood for, see `heard`
         self.done_in_epoch = set()  # (user, epoch, change id)
         self.deleted = set()
         self.linked = {}  # the empty account of a first sign-in -> the imported one that got its identity
@@ -130,6 +159,86 @@ class Truth:
     def remember(self, user):
         account = self.accounts[user]
         self.past[user, self.epoch, account.revision] = (account.rows, dict(account.applied))
+        self.versions[user, self.epoch, account.revision].append(account.rows)
+
+    # -- shared recipes ----------------------------------------------------------------------------------------------
+
+    def write(self, user, recipes=(), foods=(), gone=()):
+        """New rows for a receiver. Never in place: the past keeps the old ones. True when it is a change."""
+        account = self.accounts[user]
+        new = {**account.rows, "recipes": {**account.rows["recipes"], **dict(recipes)}, "foods": {**without(account.rows["foods"], gone), **dict(foods)}}
+        changed, account.rows = new != account.rows, new
+        return changed
+
+    def heard(self, users):
+        """Their rows changed. An account that came back from a backup changes without a step of its revision."""
+        for user in users:
+            if self.accounts[user].touched:
+                self.step(user)
+            self.remember(user)
+
+    def step(self, user):
+        """Something of an author reached this account. A phone that never saw it does not hold everything."""
+        account = self.accounts[user]
+        account.revision += 1
+        account.applied[f"received {self.counts['steps of a receiver']}"] = (self.epoch, account.revision)
+        self.counts["steps of a receiver"] += 1
+
+    def end(self, followed):
+        self.followed.remove(followed)
+        self.counts["recipes that became the receiver's own"] += 1
+        recipe = self.accounts[followed.reader].rows["recipes"].get(followed.recipe)
+        return recipe and self.write(followed.reader, {followed.recipe: {**recipe, "isReceived": False, "authorName": None}}.items())
+
+    def bring_up(self, followed):
+        mine, theirs = self.accounts[followed.reader].rows, self.accounts[followed.author].rows
+        old, photos = mine["recipes"].get(followed.recipe), self.photos[followed.reader]
+        source = theirs["recipes"][followed.source]["photoId"]
+        photo = source and followed.own(source)
+        if photo not in photos and not (source and self.has_file(source)):
+            photo = None
+        recipe, foods = followed.rows(theirs, photo)
+        gone = {item["foodId"] for item in old["ingredients"]} - foods.keys() if old else set()
+        changed = self.write(followed.reader, {followed.recipe: recipe}.items(), foods.items(), gone)
+        if photo:
+            photos.add(photo)
+        if old and old["photoId"] != photo:
+            photos.discard(old["photoId"])
+        return changed
+
+    def pass_on(self, author):
+        touched = set()
+        shown = lambda user, key: self.accounts[user].rows["recipes"].get(key, {}).get("inLibrary")  # noqa: E731
+        for followed in [f for f in self.followed if f.author == author]:
+            if not shown(author, followed.source):
+                changed = self.end(followed)
+            elif self.accounts[followed.reader].touched:
+                changed = self.bring_up(followed)
+            else:   # only the name, which is read and not stored
+                recipe = self.accounts[followed.reader].rows["recipes"][followed.recipe]
+                name = self.accounts[author].rows["profiles"].get("", {}).get("displayName")
+                changed = self.write(followed.reader, {followed.recipe: {**recipe, "authorName": name}}.items())
+            touched |= {followed.reader} if changed else set()
+        self.counts["receivers who got a change"] += len(touched)
+        self.heard(touched)
+
+    def received(self, user, before, was_restored):
+        """After a change of the receiver."""
+        for followed in [f for f in self.followed if f.reader == user]:
+            recipe = self.accounts[user].rows["recipes"].get(followed.recipe)
+            if recipe is None:
+                self.followed.remove(followed)
+                self.write(user, gone={item["foodId"] for item in before["recipes"][followed.recipe]["ingredients"]})
+            elif not recipe["inLibrary"]:
+                self.end(followed)
+            elif was_restored:
+                self.bring_up(followed)
+
+    def leaves(self, user):
+        self.heard({f.reader for f in [f for f in self.followed if f.author == user] if self.end(f)})
+        self.followed = [f for f in self.followed if f.reader != user]
+
+    # -- what the server did -----------------------------------------------------------------------------------------
 
     def committed(self, user, change_id, body, revision, epoch):
         account = self.accounts[user]
@@ -138,12 +247,15 @@ class Truth:
         check((user, self.epoch, change_id) not in self.done_in_epoch, "applied_once", change_id)
         if change_id in self.saved and change_id not in self.rewritten:
             check(self.saved[change_id][1] == body, "body_is_what_was_saved", change_id)
+        before, was_restored = account.rows, not account.touched
         account.apply(body)
         account.revision, account.touched, account.given_back = revision, True, False
+        self.received(user, before, was_restored)
         account.applied[change_id] = (self.epoch, revision)
         self.done_in_epoch.add((user, self.epoch, change_id))
         self.fates[change_id].add("applied")
         self.remember(user)
+        self.pass_on(user)
 
     def replaced(self, user, dataset, sent):
         account, mine = self.accounts[user], self.photos[user]
@@ -152,14 +264,26 @@ class Truth:
         lineage = sent["lineage"]
         origin = max((e for e in lineage if (user, e, lineage[e]) in self.past), key=lambda e: lineage[e], default=None)
         rows, applied = self.past[user, origin, lineage[origin]]
+        held = {table: {key_of(table, row): row for row in rows_of} for table, rows_of in sent["data"].items()}
+        rows = next((version for version in self.versions[user, origin, lineage[origin]] if version == held), rows)
         # A photo whose row was lost with the restore is gone, and only such a one.
         rows = {**rows, "recipes": {key: {**row, "photoId": row["photoId"] if row["photoId"] in mine else None}
                                     for key, row in rows["recipes"].items()}}
         got = {table: {key_of(table, row): row for row in rows_of} for table, rows_of in dataset["data"].items()}
-        check(got == rows, "replace_gives_back_what_was_acknowledged", difference(got, rows))
         account.rows, account.applied = rows, dict(applied)
         account.revision, account.touched, account.given_back = dataset["revision"], True, True
+        for followed in [f for f in self.followed if f.reader == user]:
+            recipe = rows["recipes"].get(followed.recipe, {})
+            if recipe.get("inLibrary") and recipe["isReceived"]:
+                self.bring_up(followed)
+            else:
+                self.followed.remove(followed)
+        mine_now = {f.recipe for f in self.followed if f.reader == user}
+        self.write(user, {key: {**row, "isReceived": False, "authorName": None} for key, row in account.rows["recipes"].items()
+                          if key not in mine_now}.items())
+        check(got == account.rows, "replace_gives_back_what_was_acknowledged", difference(got, account.rows))
         self.remember(user)
+        self.pass_on(user)
 
 
 # -- the world -----------------------------------------------------------------------------------------------------------
@@ -174,6 +298,7 @@ class World:
         self.folder.mkdir()
         self.server = server_on(service_pool, self.folder, new_id=self.new_uuid, new_secret=lambda: f"{self.new_uuid().hex:0<43}")
         self.truth = Truth(internal_checks)
+        self.truth.has_file = lambda photo: (self.server.photos.folder / f"{photo}.jpg").exists()
         observer = self.make_observer()
         self.phones = [phone_module.Phone(folder / f"{seed}-{n}.sqlite", observer) for n in range(4)]
         for number, phone in enumerate(self.phones):
@@ -202,13 +327,15 @@ class World:
             "duplicate": 10 * self.loss, "restart": 40 * self.kill, "sign_in": self.random.choice([1, 5]),
             "sign_out": rare(0.3), "copy_file": rare(1), "old_file": rare(0.5), "backup": 2, "restore": rare(0.5),
             "server_write": rare(1), "delete_account": rare(0.2), "refresh": rare(1), "photo_delete": rare(2),
-            "link": rare(1), "night": 0.5,
+            "link": rare(1), "night": 0.5, "share": self.random.choice([0, 4, 10]),
         }
         # And its own season, so that rare things also happen often and together.
         self.chances |= self.random.choice([{}, {}, {}, {
             "act": 12, "backup": 6, "restore": 3, "sign_in": 8}, {
             "act": 20, "copy_file": 5, "old_file": 4, "sign_in": 8}, {
-            "act": 15, "server_write": 6, "sign_in": 10, "give_up": 15}])
+            "act": 15, "server_write": 6, "sign_in": 10, "give_up": 15}, {
+            "act": 60, "share": 25, "sign_in": 2, "sign_out": 0}, {
+            "act": 40, "share": 25, "sign_in": 2, "backup": 5, "restore": 2, "delete_account": 0.5, "server_write": 4}])
 
     def trace(self, *words):
         if self.trace_on:
@@ -239,7 +366,9 @@ class World:
 
             def refused(self, phone, change_id, subject, reason):
                 world.counts["refused " + reason] += 1
-                check(change_id in world.spoiled, "only_bad_values_are_refused", (change_id, reason))
+                # After a restore a recipe of his own may be a received one again, and then an edit of it cannot stand.
+                check(change_id in world.spoiled or reason.startswith("received_") and world.counts["restores"],
+                      "only_bad_values_are_refused", (change_id, reason))
                 truth.fates[change_id].add("refused")
 
             def dropped(self, phone, change_id, subject):
@@ -346,8 +475,8 @@ class World:
             past = self.truth.past.get((state["userId"], state["epoch"], state["knownRevision"]))
             check(past is not None, "known_revision_is_true", f"{phone.name} knows a revision that never was")
             if not state["outdated"]:
-                expected = past[0]
-                check(rows == expected, "known_revision_is_true", (phone.name, difference(rows, expected)))
+                versions = self.truth.versions[state["userId"], state["epoch"], state["knownRevision"]]
+                check(rows in versions, "known_revision_is_true", (phone.name, difference(rows, past[0])))
 
     # -- the network -------------------------------------------------------------------------------------------------
 
@@ -599,7 +728,8 @@ class World:
     async def step_backup(self):
         async with self.pool.acquire() as db:
             tables = {table: await db.fetch(f"SELECT * FROM {table}") for table in STORED}
-        self.backups.append((tables, copy.deepcopy(self.truth.accounts), copy.deepcopy(self.truth.photos), self.truth.epoch))
+        self.backups.append((tables, copy.deepcopy(self.truth.accounts), copy.deepcopy(self.truth.photos), self.truth.epoch,
+                             list(self.truth.followed)))
 
     async def step_night(self):
         await self.server.every_night()
@@ -649,8 +779,9 @@ class World:
         """restore.sh with an older backup, and then what the operator repeats by hand: deletions and links."""
         if not self.backups:
             return
-        tables, accounts, photos, epoch = self.random.choice(self.backups[-6:])
+        tables, accounts, photos, epoch, followed = self.random.choice(self.backups[-6:])
         truth = self.truth
+        truth.followed = list(followed)
         truth.accounts, truth.photos = copy.deepcopy(accounts), copy.deepcopy(photos)
         linked = {person: user for person, user in truth.owner.items() if user in truth.imports}
         async with self.pool.acquire() as db:
@@ -679,9 +810,9 @@ class World:
             await self.by_hand(db, linked)
             await sweep(db, self.server)
             owner = {row["apple_sub"]: str(row["id"]) for row in await db.fetch("SELECT id, apple_sub FROM users WHERE apple_sub IS NOT NULL")}
-            links = {str(row["source_id"]) for row in await db.fetch("SELECT source_id FROM account_links")}
+            links = {str(row["source_id"]): str(row["target_id"]) for row in await db.fetch("SELECT source_id, target_id FROM account_links")}
             known = {str(row["user_id"]) for row in await db.fetch("SELECT user_id FROM deleted_accounts")}
-        truth.linked = {source: target for source, target in truth.linked.items() if source in links}
+        truth.linked = links  # also one that an earlier restore had lost: this backup may be younger than that one
         truth.forgotten = truth.deleted - known
         # An account that is younger than the backup is lost, and one that an earlier restore lost may be back.
         self.counts["accounts lost by a restore"] += len(set(truth.owner.values()) - truth.accounts.keys())
@@ -696,6 +827,7 @@ class World:
 
         async def erase(user):
             await db.fetch("SELECT erase_account($1)", uuid.UUID(user))
+            truth.leaves(user)
             truth.accounts.pop(user, None)
             truth.photos.pop(user, None)
         for user in sorted(truth.accounts.keys() & truth.deleted):
@@ -725,7 +857,7 @@ class World:
             return
         user = self.random.choice(list(self.truth.owner.values()))
         account, body = self.truth.accounts[user], empty_change()
-        rows = account.rows
+        rows = self.own_rows(account.rows)
         if rows["foods"]:
             food = self.random.choice(list(rows["foods"].values()))
             body["updates"]["foods"] = [{"id": food["id"], "name": f"Repaired {self.clock}"}]
@@ -734,7 +866,8 @@ class World:
         if rows["weights"] and self.random.random() < 0.3:
             body["deletes"]["weights"] = [self.random.choice(list(rows["weights"]))]
         async with self.pool.acquire() as db, db.transaction():
-            await db.execute("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", uuid.UUID(user))
+            await lock_with_readers(db, uuid.UUID(user))
+            shared = await Following.look(db, self.server.photos, uuid.UUID(user))
             for food in body["updates"].get("foods", []):
                 await db.execute("UPDATE foods SET name = $3 WHERE user_id = $1 AND id = $2",
                                  uuid.UUID(user), uuid.UUID(food["id"]), food["name"])
@@ -742,7 +875,11 @@ class World:
                 await db.execute("DELETE FROM diary_entries WHERE user_id = $1 AND id = $2", uuid.UUID(user), uuid.UUID(key))
             for key in body["deletes"].get("weights", []):
                 await db.execute("DELETE FROM weights WHERE user_id = $1 AND day = $2", uuid.UUID(user), date.fromisoformat(key))
+            if not account.touched:
+                await shared.catch_up()
+            await shared.pass_on()
             revision = await self.server.raise_revision(db, uuid.UUID(user))
+        await self.server.photos.remove(shared.lost_files)
         self.truth.committed(user, f"server write {self.clock}", body, revision or 0, self.truth.epoch)
         self.counts["server writes"] += 1
 
@@ -765,6 +902,7 @@ class World:
         if status == 200:
             check(self.session_of.get(user) == phone.token, "one_session", "a replaced phone deleted the account")
             self.truth.deleted.add(user)
+            self.truth.leaves(user)
             del self.truth.accounts[user], self.truth.photos[user], self.session_of[user]
             self.truth.owner = {person: owner for person, owner in self.truth.owner.items() if owner != user}
             self.counts["accounts deleted"] += 1
@@ -773,6 +911,62 @@ class World:
                 self.may_erase = phone
                 phone.erase()
                 self.may_erase = None
+
+    @staticmethod
+    def own_rows(rows):
+        """Without the products of received recipes: the app offers them nowhere."""
+        received = {item["foodId"] for recipe in rows["recipes"].values() if recipe["isReceived"] for item in recipe["ingredients"]}
+        return {**rows, "foods": without(rows["foods"], received)}
+
+    async def step_share(self):
+        """The author sends a link, and somebody opens it. His phone has just synced: it knows the epoch."""
+        author, reader = self.pick(lambda phone: phone.is_ready), None
+        if author:
+            reader = self.pick(lambda phone: phone.is_ready and phone.state["userId"] != author.state["userId"]) or author
+        for phone in filter(None, (author, reader)):
+            if phone.state and (phone.token is None or self.session_of.get(phone.state["userId"]) != phone.token):
+                await self.sign_in(phone, phone.state["appleSub"])
+        if not author or any(phone.token is None or not phone.is_ready for phone in (author, reader)) \
+                or reader.state["epoch"] != self.truth.epoch:
+            return
+        truth, giver, taker = self.truth, author.state["userId"], reader.state["userId"]
+        if not {giver, taker} <= truth.accounts.keys():
+            return  # killed while it signed in, and still on the account that was linked away
+        own = lambda: {key: row for key, row in truth.accounts[giver].rows["recipes"].items() if row["inLibrary"]}  # noqa: E731
+        if all(row["isReceived"] for row in own().values()):
+            rows, body = self.own_rows(author.rows()), empty_change()
+            self.acting = giver
+            await self.act_recipe(author, rows, body)
+            author.save(str(self.new_uuid()), "recipe", body)
+            await self.drain(author)
+        source = self.some(own()) if giver in truth.accounts and author.token else None
+        if not source:
+            return
+        status, answer = await self.server.invite(author.token, json.dumps({"recipeIds": [source["id"]]}))
+        check(status == 200, "an_invitation", answer)
+        status, joined = await self.server.accept(reader.token, answer["token"])
+        check(status == 200, "an_invitation", joined)
+        # A received one leads to its author.
+        origin = next((f for f in truth.followed if (f.reader, f.recipe) == (giver, source["id"])), None)
+        giver, source_id = (origin.author, origin.source) if origin else (giver, source["id"])
+        has = next((f for f in truth.followed if (f.reader, f.author, f.source) == (taker, giver, source_id)), None)
+        if giver == taker or has:
+            check(joined["recipeIds"] == [has.recipe if has else source_id], "an_invitation", "nothing is added twice")
+            return
+        self.counts["recipes shared on"] += origin is not None
+        async with self.pool.acquire() as db:
+            line = await db.fetchrow("SELECT id, created_at FROM followed_recipes WHERE user_id = $1 AND recipe_id = $2",
+                                     uuid.UUID(taker), uuid.UUID(joined["recipeIds"][0]))
+        account, was_restored = truth.accounts[taker], not truth.accounts[taker].touched
+        followed = Followed(str(line["id"]), taker, joined["recipeIds"][0], giver, source_id, server_module._plain(line["created_at"]))
+        account.touched, account.given_back = True, False
+        truth.step(taker)
+        if was_restored:
+            truth.received(taker, account.rows, True)
+        truth.followed.append(followed)
+        truth.bring_up(followed)
+        truth.remember(taker)
+        self.counts["recipes received"] += 1
 
     async def step_photo_delete(self):
         """Any photo, also one of another user: a request names only the id."""
@@ -815,7 +1009,7 @@ class World:
 
     async def act(self, phone):
         self.acting = phone.state["userId"]
-        rows, body = phone.rows(), empty_change()
+        rows, body = self.own_rows(phone.rows()), empty_change()
         name = "onboarding" if not rows["profiles"] else self.random.choice([
             "cart", "cart", "cart", "edit_entry", "rename", "correct", "correct_past", "recipe", "edit_recipe",
             "delete_entry", "delete_food", "delete_recipe", "weight", "target", "plan", "serving", "swap"])
@@ -961,10 +1155,10 @@ class World:
         body["inserts"]["recipes"] = [{
             "id": self.new_id(rows, "recipes"), "inLibrary": True, "name": f"Recipe {self.clock}", "description": None,
             "emoji": None, "photoId": await self.photo(phone), "isLiquid": False, "cookedWeightG": None,
-            "createdAt": self.moment(), "ingredients": await self.ingredients(rows, body)}]
+            "isReceived": False, "authorName": None, "createdAt": self.moment(), "ingredients": await self.ingredients(rows, body)}]
 
     async def act_edit_recipe(self, phone, rows, body):
-        if recipe := self.some(rows["recipes"]):
+        if recipe := self.some({key: row for key, row in rows["recipes"].items() if not row["isReceived"]}):
             change = {"id": recipe["id"], "cookedWeightG": self.number(1, 5000, 1)}
             if self.random.random() < 0.7:
                 change["ingredients"] = await self.ingredients(rows, body)
@@ -1050,7 +1244,9 @@ class World:
         if phone.token and self.session_of.get(phone.state["userId"]) == phone.token:
             account = self.truth.accounts[phone.state["userId"]]
             expected = account.rows
-            check(phone.rows() == expected, "phone_equals_server", (phone.name, difference(phone.rows(), expected)))
+            state = phone.state
+            versions = [expected] if account.touched else self.truth.versions[state["userId"], state["epoch"], state["knownRevision"]]
+            check(phone.rows() in versions, "phone_equals_server", (phone.name, difference(phone.rows(), expected)))
 
     async def server_rows(self, user):
         async with self.pool.acquire() as db:
@@ -1093,11 +1289,14 @@ class World:
         async with self.pool.acquire() as db:
             for user in self.truth.deleted:
                 for table in STORED:
-                    if table in ("account_links", "deleted_accounts"):
-                        continue  # random ids, kept on purpose
+                    if table in ("account_links", "deleted_accounts", "recipe_invite_items"):
+                        continue  # random ids, kept on purpose; the items have an author, see below
                     column = "id" if table == "users" else "user_id"
                     left = await db.fetchval(f"SELECT count(*) FROM {table} WHERE {column} = $1", uuid.UUID(user))
                     check(left == 0, "nothing_after_deletion", table)
+                for table in ("followed_recipes", "recipe_invite_items"):
+                    left = await db.fetchval(f"SELECT count(*) FROM {table} WHERE author_id = $1", uuid.UUID(user))
+                    check(left == 0, "nothing_after_deletion", f"{table} of a deleted author")
 
 
 # -- running many seeds --------------------------------------------------------------------------------------------------
@@ -1123,7 +1322,7 @@ async def run_seeds(url, seeds, steps, trace=False):
                 if trace or isinstance(error, sqlite3.OperationalError) and "no such table" not in str(error):
                     raise
                 failures.append((seed, f"crash: {type(error).__name__} {error}"[:600]))
-            counts += world.counts
+            counts += world.counts + world.truth.counts
             counts["steps"] += length
             counts["runs"] += 1
             for phone in world.phones:

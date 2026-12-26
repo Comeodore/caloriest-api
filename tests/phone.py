@@ -14,8 +14,8 @@ import sqlite3
 import uuid
 from contextlib import contextmanager
 
-from app.tables import (ADDED, ADDED_TABLES, COLUMNS, CONTRACT, DELETE_ORDER, INSERT_ORDER, KEY, REMOVED, REPLACED_BY_INSERT, empty_change,
-                        key_of, upgraded)
+from app.tables import (ADDED, ADDED_TABLES, COLUMNS, COMPUTED, CONTRACT, DELETE_ORDER, INSERT_ORDER, KEY, REMOVED, REPLACED_BY_INSERT,
+                        computed, empty_change, key_of, upgraded)
 
 SCHEMA = """
 CREATE TABLE syncState (
@@ -45,7 +45,7 @@ CREATE UNIQUE INDEX foods_library_barcode_key ON foods (barcode) WHERE inLibrary
 CREATE UNIQUE INDEX foods_library_slug_key ON foods (catalogSlug) WHERE inLibrary AND catalogSlug IS NOT NULL;
 CREATE TABLE recipes (
     id TEXT PRIMARY KEY, inLibrary INTEGER, name TEXT, description TEXT, emoji TEXT, photoId TEXT, isLiquid INTEGER,
-    cookedWeightG REAL, createdAt TEXT
+    cookedWeightG REAL, createdAt TEXT, isReceived INTEGER, authorName TEXT
 );
 CREATE TABLE recipeIngredients (
     id       TEXT PRIMARY KEY,
@@ -116,7 +116,7 @@ class Phone:
                 for statement in SCHEMA.split(";\n") if since > version else ():
                     if re.match(rf"\s*CREATE (TABLE {table}\b|(UNIQUE )?INDEX \w+ ON {table}\b)", statement):
                         self.db.execute(statement)
-            for (table, field), (since, default) in ADDED.items():
+            for (table, field), (since, default) in [*ADDED.items(), *((key, (since, value)) for key, (since, _, value) in COMPUTED.items())]:
                 if since > version:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN {field}")
                     self.db.execute(f"UPDATE {table} SET {field} = ?", (default,))
@@ -507,6 +507,8 @@ class Phone:
             if new is None and old and key in old[name]:
                 # Removed on the server meanwhile. It comes back for this row, out of the library.
                 new = {**old[name][key], "inLibrary": False}
+                if name == "recipes":   # it is the user's own now, whatever it was
+                    new |= {"isReceived": False, "authorName": None}
                 revived.append((name, new))
             if new is None or not self._has_references(name, new, body, old, fit):
                 return False
@@ -548,11 +550,12 @@ class Phone:
     # -- single rows -------------------------------------------------------------------------------------------------
 
     def _read(self, table, key=None):
-        columns = [column for column in COLUMNS[table] if column != "ingredients"]
+        kinds = {**COLUMNS[table], **{name: kind for name, (_, kind, _) in computed(table).items()}}
+        columns = [column for column in kinds if column != "ingredients"]
         where, values = ("", ()) if key is None or not KEY[table] else (f" WHERE {KEY[table]} = ?", (key,))
         rows = []
         for stored in self.db.execute(f"SELECT {', '.join(columns)} FROM {table}{where} ORDER BY 1", values).fetchall():
-            row = {column: bool(stored[column]) if COLUMNS[table][column] == "bool" else stored[column]
+            row = {column: bool(stored[column]) if kinds[column] == "bool" else stored[column]
                    for column in columns}
             if table == "recipes":
                 row["ingredients"] = [dict(item) for item in self.db.execute(
@@ -571,7 +574,7 @@ class Phone:
         self.db.execute(f"DELETE FROM {table}{where}", values)
 
     def _put(self, table, row):
-        columns = [column for column in COLUMNS[table] if column != "ingredients"]
+        columns = [column for column in [*COLUMNS[table], *computed(table)] if column != "ingredients"]
         self.db.execute(f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",
                         [row[column] for column in columns])
         for position, item in enumerate(row.get("ingredients", [])):

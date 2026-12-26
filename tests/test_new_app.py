@@ -47,7 +47,7 @@ def test_the_answers_to_a_change(running):
         assert await anna.ask("POST", "/v1/changes", 422, content=b"\xff{") == {"code": "refused", "reason": "not_json"}
         assert await anna.ask("GET", "/v1/data", 422, params={"knownRevision": "x"}) == {"code": "refused", "reason": "knownRevision"}
         assert await anna.ask("GET", "/v1/data", 422, params={"knownRevision": "9" * 5000}) == {"code": "refused", "reason": "knownRevision"}
-        for version, status, said in (("1", 426, {"code": "app_too_old", "oldest": 2}), ("3", 503, {"code": "unavailable"})):
+        for version, status, said in (("1", 426, {"code": "app_too_old", "oldest": 2}), ("4", 503, {"code": "unavailable"})):
             for method, path in (("POST", "/v1/changes"), ("GET", "/v1/data"), ("POST", "/v1/data")):
                 assert await anna.ask(method, path, status, headers={"X-Caloriest-Contract": version}) == said
         for wrong in ("", "Bearer", "Bearer nonsense", "Bearer cal_nonsense"):
