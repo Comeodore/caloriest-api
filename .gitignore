@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+*.pem
+*.p8
+images/
+data/
+.env.*
+.DS_Store
+.claude/

@@ -1,0 +1,57 @@
+from functools import lru_cache
+from pydantic_settings import BaseSettings
+
+
+class Settings(BaseSettings):
+    database_url: str
+    http_timeout_seconds: float = 20.0  # product photos
+
+    source_timeout_seconds: float = 5.0
+    # The app gives up a few seconds after each of the next four.
+    search_timeout_seconds: float = 8.0
+    product_timeout_seconds: float = 8.0
+    barcode_timeout_seconds: float = 20.0
+    ai_timeout_seconds: float = 25.0
+    gemini_timeout_seconds: float = 60.0  # longer than any lookup: a late answer is still saved
+    database_timeout_seconds: float = 2.0
+
+    zakaz_search_store: str = "482010105"
+    zakaz_barcode_stores: str = "482010105,48246401,48215611,48225531,48267601,48221130"
+    zakaz_search_limit: int = 30
+
+    silpo_branch_id: str = "1ed43e73-051b-6842-a111-a5ad042eb496"
+    silpo_search_limit: int = 12
+    silpo_enrich_top_k: int = 12
+    silpo_max_concurrent_detail: int = 5
+
+    varus_search_limit: int = 30
+
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_thinking_level: str = "medium"  # minimal, low, medium or high; not every model has all of them
+    gemini_neg_cache_days: int = 1
+
+    public_base_url: str = "https://caloriest-api.comeodore.services"
+    image_cache_dir: str = "/data/images"
+    recipe_image_dir: str = "/data/images/recipe"
+    recipe_image_max_bytes: int = 5 * 1024 * 1024
+    recipe_image_max_per_user: int = 500
+
+    apple_team_id: str = ""
+    apple_key_id: str = ""
+    apple_bundle_id: str = "comeodore.Caloriest"
+    apple_key_file: str = "/app/apple-key.p8"
+
+    admin_token: str = ""
+    clean_up_start_hour: int = 2
+    clean_up_end_hour: int = 6
+    clean_up_check_interval_seconds: int = 600
+
+    class Config:
+        env_file = ".env"
+        extra = "ignore"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
