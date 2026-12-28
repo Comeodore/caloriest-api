@@ -39,5 +39,6 @@ def test_a_phone_and_the_server_stay_equal(template):
     if RUNS >= 400:     # a run in which nothing of it happens proves nothing
         for name in ("answers lost", "requests lost", "requests duplicated", "kills inside a step", "restores", "copies given back", "links",
                      "accounts deleted", "links repeated by hand", "deletions repeated by hand", "phones that kept a copy nobody knows",
-                     "recipes received", "recipes shared on", "receivers who got a change", "recipes that became the receiver's own"):
+                     "recipes received", "recipes shared on", "receivers who got a change", "recipes that became the receiver's own",
+                     "action measure", "apps updated", "measurements that a copy of an older app left alone"):
             assert counts[name], name

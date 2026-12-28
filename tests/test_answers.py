@@ -49,6 +49,14 @@ def recipe(food_id):
             "ingredients": [{"id": str(uuid.uuid4()), "foodId": food_id, "grams": 33.3}]}
 
 
+CM = ("neckCm", "shouldersCm", "chestCm", "waistCm", "hipsCm", "bicepsLeftCm", "bicepsRightCm", "forearmLeftCm", "forearmRightCm",
+      "wristLeftCm", "wristRightCm", "thighLeftCm", "thighRightCm", "calfLeftCm", "calfRightCm")
+
+
+def measured(day="2026-01-01", **values):
+    return {"day": day, **{field: None for field in CM}, **values}
+
+
 class Client:
     def __init__(self, server, pool):
         self.server, self.pool = server, pool
@@ -125,7 +133,7 @@ async def half_a_copy(server, pool):
     client = await Client(server, pool).start()
     assert (await client.change(inserts={"weights": [{"day": "2026-01-01", "kg": 70}]}))[0] == 200
     await pool.execute("UPDATE users SET lineage = jsonb_build_object($2::text, revision) WHERE id = $1", uuid.UUID(client.user), client.epoch)
-    tables = {table: [] for table in ("foods", "recipes", "profiles", "dailyTargets", "weights", "diaryEntries")}
+    tables = {table: [] for table in ("foods", "recipes", "profiles", "dailyTargets", "weights", "measurements", "diaryEntries")}
     envelope = {"epoch": client.epoch, "lineage": {client.epoch: 5}}
     for name, copy in {"no data": envelope, "empty data": {**envelope, "data": {}}, "an unknown name": {**envelope, "data": tables, "x": 1},
                        **{f"no {table}": {**envelope, "data": {t: r for t, r in tables.items() if t != table}} for table in tables}}.items():
@@ -217,7 +225,7 @@ async def raw_fuzz(server, pool, count):
     value = re.compile(r'"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?|true|false|null')
     for number in range(count):
         rows = {"foods": [good], "recipes": [recipe(good["id"])], "profiles": [], "dailyTargets": [],
-                "weights": [{"day": "2026-01-01", "kg": 70}], "diaryEntries": [entry(good["id"])]}
+                "weights": [{"day": "2026-01-01", "kg": 70}], "measurements": [measured(waistCm=80.5)], "diaryEntries": [entry(good["id"])]}
         change = json.dumps({"id": str(uuid.uuid4()), "epoch": client.epoch, "baseRevision": await client.revision(), "inserts": rows})
         copy = json.dumps({"epoch": client.epoch, "lineage": {client.epoch: 10 ** 6}, "data": rows})
 
@@ -547,7 +555,7 @@ def test_a_copy_is_given_back_once(on_a_server):
         _, answer = await server.sign_in(proof(person))
         status, changed = await server.data(answer["token"], old_epoch, 5)
         assert (status, changed["code"], changed["restoredFrom"]) == (409, "epoch_changed", {old_epoch: 0})
-        rows = {table: [] for table in ("recipes", "profiles", "dailyTargets", "weights", "diaryEntries")}
+        rows = {table: [] for table in ("recipes", "profiles", "dailyTargets", "weights", "measurements", "diaryEntries")}
         copy = json.dumps({"epoch": changed["epoch"], "lineage": {old_epoch: 5}, "data": {**rows, "foods": [food()]}})
         answers = await asyncio.gather(*(server.replace(answer["token"], copy) for _ in range(4)))
         assert sorted(status for status, _ in answers) == [200, 409, 409, 409]

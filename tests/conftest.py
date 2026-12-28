@@ -17,7 +17,7 @@ from app.photos import Photos
 from app.sessions import Refused, Session, new_token
 
 ADMIN = {"X-Admin-Token": "test-admin"}
-APP = {"X-Caloriest-Contract": "3"}
+APP = {"X-Caloriest-Contract": "5"}
 # Of an app that is too old: no contract, and a token that is not of a session.
 OLD_BUILD = {"Authorization": "Bearer eyJhbGciOiJSUzI1NiJ9.e30.c2ln"}
 

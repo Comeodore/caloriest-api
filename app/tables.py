@@ -10,7 +10,7 @@ Versions. COLUMNS is the newest contract, CONTRACT its number. Every request of 
 built for in the header X-Caloriest-Contract, and the server speaks that version with it:
   * ADDED: a field that an older app does not know. It sends rows without it, and new rows get the default. Its update of
     a group (GROUPS) that has a new member sets that member to the default, because it was a part of the old numbers. A row
-    that an older app replaces (weights, targets, the profile) keeps the newer field. It is not sent to an older app.
+    that an older app replaces (weights, measurements, targets, the profile) keeps the newer field. It is not sent to an older app.
   * REMOVED: a field that is gone. An older app must still send it, and it is ignored; it is sent the constant given here.
     An app that was updated takes the field out of its queue, and with it an update that held nothing else: an update
     of the key alone is refused.
@@ -27,13 +27,14 @@ What never happens while an app is supported (OLDEST): a limit gets narrower, a 
 be empty must not be, a table goes. An older app would be refused for being older, and its user would lose the change. First
 OLDEST is raised, so that such an app hears 426 and keeps everything; the migration comes after it.
 An app that was updated brings its copy and its queue up to the new version by itself (`upgraded`), and then downloads
-everything once, because the copy it has was made for the older one.
+everything once, because the copy it has was made for the older one. If it gives that copy back after a restore before the
+download, the tables that are new to it are empty in it, and what the backup held of them is lost.
 """
 import re
 
 NUMBER_1, NUMBER_3 = 1, 3  # digits after the point; a value with more is refused, never rounded
 
-CONTRACT = 3
+CONTRACT = 5
 OLDEST = 3
 ADDED = {}  # (table, field): (the version that brought it, the default)
 REMOVED = {}  # (table, field): (the first version without it, what an older app is sent)
@@ -41,7 +42,7 @@ COMPUTED = {  # (table, field): (the version that brought it, its kind, the valu
     ("recipes", "isReceived"): (3, "bool", False),
     ("recipes", "authorName"): (3, "text", None),
 }
-ADDED_TABLES = {}  # table: (the version that brought it, {field: the table it refers to})
+ADDED_TABLES = {"measurements": (4, {})}  # table: (the version that brought it, {field: the table it refers to})
 ADDED_VALUES = {}  # (table, field): {value: (the version that brought it, what an older app is sent, or None for itself)}
 
 COLUMNS = {
@@ -64,6 +65,12 @@ COLUMNS = {
         "firstDay": "date", "kcal": "int", "proteinG": NUMBER_3, "fatG": NUMBER_3, "carbsG": NUMBER_3,
     },
     "weights": {"day": "date", "kg": NUMBER_1},
+    "measurements": {
+        "day": "date", "neckCm": NUMBER_1, "shouldersCm": NUMBER_1, "chestCm": NUMBER_1, "waistCm": NUMBER_1,
+        "hipsCm": NUMBER_1, "bicepsLeftCm": NUMBER_1, "bicepsRightCm": NUMBER_1,
+        "forearmLeftCm": NUMBER_1, "forearmRightCm": NUMBER_1, "wristLeftCm": NUMBER_1, "wristRightCm": NUMBER_1,
+        "thighLeftCm": NUMBER_1, "thighRightCm": NUMBER_1, "calfLeftCm": NUMBER_1, "calfRightCm": NUMBER_1,
+    },
     "diaryEntries": {
         "id": "uuid", "day": "date", "meal": "text", "foodId": "uuid", "recipeId": "uuid", "grams": NUMBER_1,
         "kcal": NUMBER_3, "proteinG": NUMBER_3, "fatG": NUMBER_3, "carbsG": NUMBER_3, "createdAt": "time",
@@ -72,15 +79,15 @@ COLUMNS = {
 
 # None: the user has one row and it has no key of its own.
 KEY = {"foods": "id", "recipes": "id", "profiles": None, "dailyTargets": "firstDay", "weights": "day",
-       "diaryEntries": "id"}
+       "measurements": "day", "diaryEntries": "id"}
 
 # One change is applied in this order on both sides: deletes, updates, inserts. Updates come before inserts because
 # "take the old product out of the library and add a new one with the same barcode" is one change.
-INSERT_ORDER = ["foods", "recipes", "profiles", "dailyTargets", "weights", "diaryEntries"]
-DELETE_ORDER = ["diaryEntries", "recipes", "foods", "weights", "dailyTargets"]
+INSERT_ORDER = ["foods", "recipes", "profiles", "dailyTargets", "weights", "measurements", "diaryEntries"]
+DELETE_ORDER = ["diaryEntries", "recipes", "foods", "weights", "measurements", "dailyTargets"]
 
 # The key says what the row is ("the weight of this day"), so two phones can make the same row. An insert replaces it.
-REPLACED_BY_INSERT = {"profiles", "dailyTargets", "weights"}
+REPLACED_BY_INSERT = {"profiles", "dailyTargets", "weights", "measurements"}
 
 # Fields that mean something only together: an update carries all of a group or none.
 GROUPS = {
@@ -116,13 +123,16 @@ def upgraded(table, row, version, whole):
     return new
 
 
-def as_known(table, row, version):
-    known = {}
-    for name in [*COLUMNS[table], *computed(table), *(name for of, name in REMOVED if of == table)]:
-        if name in known_fields(table, version):
+def as_known(table, rows, version):
+    fields, known = known_fields(table, version), []
+    names = [name for name in (*COLUMNS[table], *computed(table), *(name for of, name in REMOVED if of == table)) if name in fields]
+    for row in rows:
+        new = {}
+        for name in names:
             value = row[name] if name in row else REMOVED[table, name][1]
             since, older = ADDED_VALUES.get((table, name), {}).get(value, (0, None)) if isinstance(value, str) else (0, None)
-            known[name] = older if since > version and older is not None else value
+            new[name] = older if since > version and older is not None else value
+        known.append(new)
     return known
 
 

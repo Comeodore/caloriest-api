@@ -57,6 +57,7 @@ HOST=<server> ./deploy.sh rollback [tag]   # the previous image, or one that `./
   slug is agreed with the owner first.
 - An app below `OLDEST`, or without the header, hears 426 `app_too_old` on every route of the app but the pictures, and
   nothing it sends is applied. A lookup with `X-Admin-Token` needs no contract.
+- Contract 3 is TestFlight builds 44 to 47.
 - The number is the version of `app/tables.py`, whose docstring has the rules for changing a synced field. Above
   `CONTRACT` the sync answers 503, so the server ships a new number before the app does.
 - Routes: `/openapi.json` with `X-Admin-Token`. Sync requests and answers: the docstring of `app/sync.py`;

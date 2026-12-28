@@ -312,13 +312,13 @@ class Server:
                       "created_at": made_up.created_at} for food_id, food in of.foods.items()]
             answer.append({
                 "state": "yours" if author_id == user.user_id else "added" if (author_id, key) in has else "new",
-                "recipe": as_known("recipes", {
+                "recipe": as_known("recipes", [{
                     **{column: _plain(recipe[in_postgres(column)]) for column in COLUMNS["recipes"] if column != "ingredients"},
                     "ingredients": [{"id": str(made_up.own(line)), "foodId": str(made_up.own(food)), "grams": float(grams)}
                                     for line, food, grams in of.ingredients],
-                    "isReceived": True, "authorName": names.get(author_id)}, contract),
-                "foods": [as_known("foods", {column: _plain(food[in_postgres(column)]) for column in COLUMNS["foods"]}, contract)
-                          for food in foods]})
+                    "isReceived": True, "authorName": names.get(author_id)}], contract)[0],
+                "foods": as_known("foods", [{column: _plain(food[in_postgres(column)]) for column in COLUMNS["foods"]}
+                                            for food in foods], contract)})
         return 200, {"recipes": answer}
 
     @answered
@@ -602,7 +602,7 @@ class Server:
             if recipe["id"] in following:
                 recipe |= {"isReceived": True, "authorName": following[recipe["id"]]}
         if contract < CONTRACT:
-            data = {table: [as_known(table, row, contract) for row in data[table]] for table in known_tables(contract)}
+            data = {table: as_known(table, data[table], contract) for table in known_tables(contract)}
         return {"epoch": epoch, "revision": user.revision, "lineage": user.lineage, "data": data}
 
 

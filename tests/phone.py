@@ -15,7 +15,7 @@ import uuid
 from contextlib import contextmanager
 
 from app.tables import (ADDED, ADDED_TABLES, COLUMNS, COMPUTED, CONTRACT, DELETE_ORDER, INSERT_ORDER, KEY, REMOVED, REPLACED_BY_INSERT,
-                        computed, upgraded)
+                        computed, known_tables, upgraded)
 
 SCHEMA = """
 CREATE TABLE syncState (
@@ -63,6 +63,11 @@ CREATE TABLE profiles (
 );
 CREATE TABLE dailyTargets (firstDay TEXT PRIMARY KEY, kcal INTEGER, proteinG REAL, fatG REAL, carbsG REAL);
 CREATE TABLE weights (day TEXT PRIMARY KEY, kg REAL);
+CREATE TABLE measurements (
+    day TEXT PRIMARY KEY, neckCm REAL, shouldersCm REAL, chestCm REAL, waistCm REAL, hipsCm REAL,
+    bicepsLeftCm REAL, bicepsRightCm REAL, forearmLeftCm REAL, forearmRightCm REAL, wristLeftCm REAL, wristRightCm REAL,
+    thighLeftCm REAL, thighRightCm REAL, calfLeftCm REAL, calfRightCm REAL
+);
 CREATE TABLE diaryEntries (
     id TEXT PRIMARY KEY, day TEXT, meal TEXT,
     foodId TEXT REFERENCES foods (id) DEFERRABLE INITIALLY DEFERRED,
@@ -87,9 +92,14 @@ class Observer:
     def moved(self, phone, user_id, change_ids): pass
 
 
+def makes(statement, table):
+    return re.match(rf"\s*CREATE (TABLE {table}\b|(UNIQUE )?INDEX \w+ ON {table}\b)", statement)
+
+
 class Phone:
-    def __init__(self, path, observer=None):
+    def __init__(self, path, observer=None, contract=CONTRACT):
         self.path = path
+        self.contract = contract  # what the installed app was built for
         self.observer = observer or Observer()
         self.keychain = None  # survives a kill, is not in the database file
         self.checkpoint = lambda: None  # the simulator kills the phone here
@@ -104,14 +114,14 @@ class Phone:
         self.waiting = None
         self.stopped = None  # why the sync stands until the next start or sign-in; nothing is lost
         state = self.state
-        if state and state["contract"] < CONTRACT:
+        if state and state["contract"] < self.contract:
             self._upgrade(state["contract"])
 
     def _upgrade(self, version):
         with self.transaction():
             for table, (since, _) in ADDED_TABLES.items():
                 for statement in SCHEMA.split(";\n") if since > version else ():
-                    if re.match(rf"\s*CREATE (TABLE {table}\b|(UNIQUE )?INDEX \w+ ON {table}\b)", statement):
+                    if makes(statement, table):
                         self.db.execute(statement)
             for (table, field), (since, default) in [*ADDED.items(), *((key, (since, value)) for key, (since, _, value) in COMPUTED.items())]:
                 if since > version:
@@ -127,7 +137,7 @@ class Phone:
                 before = [(table, key, row and upgraded(table, row, version, whole=True)) for table, key, row in item["before"]]
                 self.db.execute("UPDATE pendingChanges SET body = ?, before = ? WHERE id = ?",
                                 (json.dumps(body), json.dumps(before), item["id"]))
-            self.db.execute("UPDATE syncState SET contract = ?, outdated = 1", (CONTRACT,))
+            self.db.execute("UPDATE syncState SET contract = ?, outdated = 1", (self.contract,))
 
     def restart(self):
         self.db.close()
@@ -144,6 +154,10 @@ class Phone:
             if self.db.in_transaction:
                 self.db.execute("ROLLBACK")
             raise
+
+    @property
+    def tables(self):
+        return known_tables(self.contract)
 
     @property
     def token(self):
@@ -175,7 +189,7 @@ class Phone:
                 for row in self.db.execute("SELECT * FROM pendingChanges ORDER BY position")]
 
     def rows(self):
-        return {table: {key_of(table, row): row for row in self._read(table)} for table in INSERT_ORDER}
+        return {table: {key_of(table, row): row for row in self._read(table)} for table in self.tables}
 
     def save(self, change_id, subject, body):
         with self.transaction():
@@ -217,9 +231,10 @@ class Phone:
         if self.state is None:
             with self.transaction():
                 for statement in SCHEMA.split(";\n"):
-                    self.db.execute(statement)
+                    if not any(makes(statement, table) for table in ADDED_TABLES if table not in self.tables):
+                        self.db.execute(statement)
                 self.db.execute("INSERT INTO syncState (userId, appleSub, contract) VALUES (?, ?, ?)",
-                                (user_id, apple_sub, CONTRACT))
+                                (user_id, apple_sub, self.contract))
         self.token = answer["token"]
         self.checkpoint()
         return "ready"
@@ -240,7 +255,7 @@ class Phone:
         state = self.state
         if self.token is None or state is None or self.stopped:
             return None
-        request = {"token": self.token, "contract": CONTRACT}
+        request = {"token": self.token, "contract": self.contract}
         queue = self.queue()
         if self.step == "replace":
             mine = self._lineage(state)
@@ -338,7 +353,7 @@ class Phone:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             self._undo(self.queue())
-            return {table: self._read(table) for table in INSERT_ORDER}
+            return {table: self._read(table) for table in self.tables}
         finally:
             self.db.execute("ROLLBACK")
 
@@ -379,8 +394,8 @@ class Phone:
 
     def _beside(self, body, own):
         """A change made on an empty account, for an account that has data. What the account has wins: its profile with the
-        plan and the targets, and its weight of a day. `own`: what the queue itself brought, which its later changes may
-        still replace or delete."""
+        plan and the targets, and its weight and its measurements of a day. `own`: what the queue itself brought, which its
+        later changes may still replace or delete."""
         has_profile = ("profiles", "") not in own and self._get("profiles", "") is not None
         kept = empty_change()
         for section, tables in body.items():
@@ -398,9 +413,9 @@ class Phone:
 
     def _load(self, download):
         for table in DELETE_ORDER + ["profiles"]:
-            for row in self._read(table):
+            for row in self._read(table) if table in self.tables else ():
                 self._delete(table, key_of(table, row))
-        for table in INSERT_ORDER:
+        for table in self.tables:
             for row in download["data"][table]:
                 self._put(table, row)
         self.db.execute("UPDATE syncState SET epoch = ?, knownRevision = ?, lineage = ?, moving = 0, outdated = 0",

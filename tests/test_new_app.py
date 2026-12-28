@@ -46,7 +46,7 @@ def test_the_answers_to_a_change(running):
         assert await anna.ask("GET", "/v1/data", 422, params={"knownRevision": "x"}) == {"code": "refused", "reason": "knownRevision"}
         assert await anna.ask("GET", "/v1/data", 422, params={"knownRevision": "9" * 5000}) == {"code": "refused", "reason": "knownRevision"}
         for method, path in (("POST", "/v1/changes"), ("GET", "/v1/data"), ("POST", "/v1/data")):
-            assert await anna.ask(method, path, 503, headers={"X-Caloriest-Contract": "4"}) == {"code": "unavailable"}
+            assert await anna.ask(method, path, 503, headers={"X-Caloriest-Contract": "6"}) == {"code": "unavailable"}
         for wrong in ("", "Bearer", "Bearer nonsense", "Bearer cal_nonsense"):
             for method, path in (("POST", "/v1/changes"), ("GET", "/v1/data"), ("POST", "/v1/data")):
                 assert await anna.ask(method, path, 401, headers={"Authorization": wrong}) == {"code": "invalid_token"}
@@ -64,7 +64,7 @@ def test_a_copy_goes_back_after_a_restore(running):
         await anna.sign_in()
         assert await anna.ask("GET", "/v1/data", 409, params={"epoch": old, "knownRevision": 4}) == {
             "code": "epoch_changed", "epoch": anna.epoch, "restoredFrom": {old: 0}}
-        rows = {table: [] for table in ("foods", "recipes", "profiles", "dailyTargets", "diaryEntries")}
+        rows = {table: [] for table in ("foods", "recipes", "profiles", "dailyTargets", "measurements", "diaryEntries")}
         copy = {"epoch": anna.epoch, "lineage": {old: 4}, "data": {**rows, **WEIGHT}}
         assert await anna.ask("POST", "/v1/data", 422, json={**copy, "data": WEIGHT}) == {"code": "refused", "reason": "data"}
         given = await anna.ask("POST", "/v1/data", 200, json=copy)

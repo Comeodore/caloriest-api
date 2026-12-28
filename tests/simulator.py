@@ -24,7 +24,7 @@ from app import sync as server_module
 from app.following import Following, lock_with_readers
 from app.photos import Photos
 from app.sessions import Session
-from app.tables import INSERT_ORDER, REPLACED_BY_INSERT
+from app.tables import ADDED_TABLES, COLUMNS, CONTRACT, INSERT_ORDER, OLDEST, REPLACED_BY_INSERT, known_tables
 from fake_apple import TrustingApple, proof
 from phone import empty_change, key_of
 
@@ -35,12 +35,13 @@ INSTALLED = [OLDEST, OLDEST, MEASUREMENTS, CONTRACT, CONTRACT]
 
 TODAY = date(2026, 12, 23)
 PEOPLE = ["anna", "boris", "clara"]
-STORED = ["users", "sessions", "applied_changes", "recipe_images", "profiles", "daily_targets", "weights", "foods",
-          "recipes", "recipe_ingredients", "diary_entries", "account_links", "deleted_accounts", "followed_recipes",
+STORED = ["users", "sessions", "applied_changes", "recipe_images", "profiles", "daily_targets", "weights", "measurements",
+          "foods", "recipes", "recipe_ingredients", "diary_entries", "account_links", "deleted_accounts", "followed_recipes",
           "recipe_invites", "recipe_invite_items"]
 
 BAD_VALUES = [("diaryEntries", "grams", 0), ("foods", "kcalPer100", -1.0), ("weights", "kg", 900.0), ("recipes", "name", ""),
-              ("foods", "name", "x\0y"), ("dailyTargets", "firstDay", "2199-01-01"), ("profiles", "heightCm", 12.345)]
+              ("foods", "name", "x\0y"), ("dailyTargets", "firstDay", "2199-01-01"), ("profiles", "heightCm", 12.345),
+              ("measurements", "waistCm", 900.0)]
 
 
 class Broken(Exception):
@@ -77,9 +78,18 @@ async def restored(db, server, **options):
     await sweep(db, server)
 
 
+def without_emoji(row):
+    return {name: value for name, value in row.items() if name != "emoji"}
+
+
+def same(rows, whole):
+    """An app of an older contract has fewer tables, and the ones it has are equal."""
+    return rows == {table: whole[table] for table in rows}
+
+
 def difference(left, right):
     of = lambda rows, table: rows.get(table, {})
-    return [(table, key, of(left, table).get(key), of(right, table).get(key)) for table in INSERT_ORDER
+    return [(table, key, of(left, table).get(key), of(right, table).get(key)) for table in left
             for key in of(left, table).keys() | of(right, table).keys()
             if of(left, table).get(key) != of(right, table).get(key)][:3]
 
@@ -249,7 +259,9 @@ class Truth:
         self.remember(user)
         self.pass_on(user)
 
-    def replaced(self, user, dataset, sent):
+    def replaced(self, user, dataset, sent, made_for):
+        """`made_for`: the contract of the app that downloaded the copy. An app that was updated and downloaded nothing since has
+        nothing in what is new to it."""
         account, mine = self.accounts[user], self.photos[user]
         check(not account.touched, "replace_only_untouched", user)
         check(dataset["revision"] > account.revision, "revision_goes_up", "after a replace")
@@ -257,7 +269,13 @@ class Truth:
         origin = max((e for e in lineage if (user, e, lineage[e]) in self.past), key=lambda e: lineage[e], default=None)
         rows, applied = self.past[user, origin, lineage[origin]]
         held = {table: {key_of(table, row): row for row in rows_of} for table, rows_of in sent["data"].items()}
-        rows = next((version for version in self.versions[user, origin, lineage[origin]] if version == held), rows)
+        # An app that was updated and downloaded nothing since: a table that is new to it is empty in its copy.
+        empty = {table: {} for table in ADDED_TABLES if was_outdated and not held[table]}
+        versions = [{**version, **empty} for version in self.versions[user, origin, lineage[origin]]]
+        rows = next((version for version in versions if same(held, version)), {**rows, **empty})
+        if "measurements" not in held:
+            self.counts["measurements that a copy of an older app left alone"] += len(account.rows["measurements"])
+        rows = {**account.rows, **{table: rows[table] for table in held}}
         # A photo whose row was lost with the restore is gone, and only such a one.
         rows = {**rows, "recipes": {key: {**row, "photoId": row["photoId"] if row["photoId"] in mine else None}
                                     for key, row in rows["recipes"].items()}}
@@ -273,7 +291,7 @@ class Truth:
         mine_now = {f.recipe for f in self.followed if f.reader == user}
         self.write(user, {key: {**row, "isReceived": False, "authorName": None} for key, row in account.rows["recipes"].items()
                           if key not in mine_now}.items())
-        check(got == account.rows, "replace_gives_back_what_was_acknowledged", difference(got, account.rows))
+        check(same(got, account.rows), "replace_gives_back_what_was_acknowledged", difference(got, account.rows))
         self.remember(user)
         self.pass_on(user)
 
@@ -290,7 +308,8 @@ class World:
         self.truth = Truth()
         self.truth.has_file = lambda photo: (self.server.photos.folder / f"{photo}.jpg").exists()
         observer = self.make_observer()
-        self.phones = [phone_module.Phone(folder / f"{seed}-{n}.sqlite", observer) for n in range(4)]
+        self.phones = [phone_module.Phone(folder / f"{seed}-{n}.sqlite", observer, contract=self.random.choice(INSTALLED))
+                       for n in range(4)]
         for number, phone in enumerate(self.phones):
             phone.name = f"phone{number}"
             phone.db.execute(f"PRAGMA user_version = {phone.contract}")  # in the file, so that an old copy of it says it too
@@ -317,7 +336,7 @@ class World:
             "duplicate": 10 * self.loss, "restart": 40 * self.kill, "sign_in": self.random.choice([1, 5]),
             "sign_out": rare(0.3), "copy_file": rare(1), "old_file": rare(0.5), "backup": 2, "restore": rare(0.5),
             "server_write": rare(1), "delete_account": rare(0.2), "refresh": rare(1), "photo_delete": rare(2),
-            "link": rare(1), "night": 0.5, "share": self.random.choice([0, 4, 10]),
+            "link": rare(1), "night": 0.5, "share": self.random.choice([0, 4, 10]), "update_app": rare(0.5),
         }
         # Some seeds change the odds, so that rare things also happen often and together.
         self.chances |= self.random.choice([{}, {}, {}, {
@@ -396,7 +415,7 @@ class World:
             check(not plan or not rows["profiles"] or rows["profiles"][""]["displayName"] != "Linked",
                   "the_plan_of_the_linked_account_wins", (change_id, plan))
             before = {section: {table: [] if table in REPLACED_BY_INSERT and (
-                rows["profiles"] or table == "weights") else changes for table, changes in tables.items()}
+                rows["profiles"] or table in ("weights", "measurements")) else changes for table, changes in tables.items()}
                 for section, tables in before.items()}
         for table, changes in before["updates"].items():
             left = {key_of(table, row): row for row in after["updates"].get(table, [])}
@@ -463,7 +482,7 @@ class World:
             check(past is not None, "known_revision_is_true", f"{phone.name} knows a revision that never was")
             if not state["outdated"]:
                 versions = self.truth.versions[state["userId"], state["epoch"], state["knownRevision"]]
-                check(rows in versions, "known_revision_is_true", (phone.name, difference(rows, past[0])))
+                check(any(same(rows, version) for version in versions), "known_revision_is_true", (phone.name, difference(rows, past[0])))
 
     async def ask_server(self, request):
         kind, token = request["kind"], request["token"]
@@ -493,7 +512,7 @@ class World:
             else:
                 check(sent["id"] in account.applied, "accepted_means_applied", sent["id"])
         if status == 200 and kind == "replace":
-            self.truth.replaced(user, body, json.loads(request["body"]))
+            self.truth.replaced(user, body, json.loads(request["body"]), request["made_for"])
             self.counts["copies given back"] += 1
         if kind == "change" and status == 422 and body["reason"] != "too_large":
             for rows in json.loads(request["body"])["inserts"].values():
@@ -504,6 +523,7 @@ class World:
             self.check_not_ahead(request)
         if status == 200 and kind != "change":
             check(body["epoch"] == self.truth.epoch, "epoch", "data of another epoch")
+            check(list(body["data"]) == known_tables(request["contract"]), "an_app_hears_only_of_its_tables", list(body["data"]))
         if kind == "change" and body.get("reason", "") != "recipes_photo_fkey" and body.get("reason", "").endswith(
                 ("_pkey", "_fkey", "_key", "missing_row", "_fields", "_group")):
             raise Broken(f"only_bad_values_are_refused: {request.get('id')} {body}")
@@ -548,10 +568,17 @@ class World:
         if phone:
             await self.phone_does(phone, lambda: self.send(phone, refresh=True))
 
-    def send(self, phone, refresh=False):
-        request = phone.next_request(refresh)
-        if request:
+    def next_request(self, phone, refresh=False):
+        is_outdated = phone.state and phone.state["outdated"]
+        made_for = phone.db.execute("PRAGMA user_version").fetchone()[0] if is_outdated else phone.contract
+        if request := phone.next_request(refresh):
+            request["made_for"] = made_for
             self.sent.append(request)
+        return request
+
+    def send(self, phone, refresh=False):
+        request = self.next_request(phone, refresh)
+        if request:
             self.flying.append((phone, request))
             self.trace(self.clock, phone.name, "sends", {k: v for k, v in request.items() if k not in ("body", "token")})
 
@@ -621,6 +648,12 @@ class World:
     async def step_restart(self):
         self.random.choice(self.phones).restart()
         self.counts["kills between steps"] += 1
+
+    async def step_update_app(self):
+        if phone := self.pick(lambda phone: phone.contract < CONTRACT):
+            phone.contract = CONTRACT
+            await self.phone_does(phone, phone.restart)
+            self.counts["apps updated"] += 1
 
     async def step_sign_in(self):
         phone = self.random.choice(self.phones)
@@ -725,7 +758,7 @@ class World:
         truth, user = self.truth, str(self.new_uuid())
         product = {**self.new_food(None, empty_rows()), "id": str(self.new_uuid())}
         body = {**empty_change(), "inserts": {
-            "foods": [product], "weights": [{"day": self.day(), "kg": 81.5}],
+            "foods": [product], "weights": [{"day": self.day(), "kg": 81.5}], "measurements": [self.measured(self.day())],
             "dailyTargets": [{"firstDay": "2026-01-01", "kcal": 1999, "proteinG": 1.0, "fatG": 2.0, "carbsG": 3.0}],
             "diaryEntries": [{"id": str(self.new_uuid()), "day": self.day(), "meal": "lunch", "foodId": product["id"],
                               "recipeId": None, **self.eaten(product, 100.0), "createdAt": self.moment()}]}}
@@ -979,7 +1012,8 @@ class World:
         rows, body = self.own_rows(phone.rows()), empty_change()
         name = "onboarding" if not rows["profiles"] else self.random.choice([
             "cart", "cart", "cart", "edit_entry", "rename", "correct", "correct_past", "recipe", "edit_recipe",
-            "delete_entry", "delete_food", "delete_recipe", "weight", "target", "plan", "serving", "swap"])
+            "delete_entry", "delete_food", "delete_recipe", "weight", "target", "plan", "serving", "swap",
+            *["measure"] * (4 if "measurements" in phone.tables else 0)])
         await getattr(self, "act_" + name)(phone, rows, body)
         if self.random.random() < self.refusals:
             self.spoil(body)
@@ -1162,6 +1196,18 @@ class World:
     async def act_weight(self, phone, rows, body):
         body["inserts"]["weights"] = [{"day": self.day(), "kg": self.number(50, 90, 1)}]
 
+    def measured(self, day):
+        fields = [field for field in COLUMNS["measurements"] if field != "day"]
+        known = self.random.sample(fields, self.random.randint(1, len(fields)))
+        return {"day": day, **{field: self.number(5, 300, 1) if field in known else None for field in fields}}
+
+    async def act_measure(self, phone, rows, body):
+        day = self.day()
+        if day in rows["measurements"] and self.random.random() < 0.3:
+            body["deletes"]["measurements"] = [day]
+        else:
+            body["inserts"]["measurements"] = [self.measured(day)]
+
     async def act_target(self, phone, rows, body):
         body["inserts"]["dailyTargets"] = [{"firstDay": self.day(), "kcal": self.random.randint(1200, 3000),
                                              "proteinG": 100.0, "fatG": 60.5, "carbsG": self.number(100, 300)}]
@@ -1202,10 +1248,9 @@ class World:
             return
         phone.waiting = None
         for _ in range(3 * len(phone.queue()) + 12):
-            request = phone.next_request()
+            request = self.next_request(phone)
             if request is None:
                 break
-            self.sent.append(request)
             status, body = await self.ask_server(request)
             await self.phone_receives(phone, request, status, body)
             if status == 204 and not phone.queue():
@@ -1217,7 +1262,8 @@ class World:
             expected = account.rows
             state = phone.state
             versions = [expected] if account.touched else self.truth.versions[state["userId"], state["epoch"], state["knownRevision"]]
-            check(phone.rows() in versions, "phone_equals_server", (phone.name, difference(phone.rows(), expected)))
+            check(any(same(phone.rows(), version) for version in versions), "phone_equals_server",
+                  (phone.name, difference(phone.rows(), expected)))
 
     async def server_rows(self, user):
         async with self.pool.acquire() as db:
