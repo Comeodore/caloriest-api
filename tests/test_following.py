@@ -9,7 +9,8 @@ from test_answers import food, recipe
 from test_user_content import JPEG, files_in, upload
 
 PROFILE = {"displayName": "Ann", "sex": "female", "dateOfBirth": "1990-05-05", "heightCm": 170, "activity": "light", "goal": "maintain",
-           "targetWeightKg": None, "pacePercent": None, "manualKcal": None, "manualProteinG": None, "manualFatG": None, "manualCarbsG": None}
+           "targetWeightKg": None, "pacePercent": None, "manualKcal": None, "manualProteinG": None, "manualFatG": None, "manualCarbsG": None,
+           "calculatedForKg": None}
 DAY = {"day": "2026-12-26", "meal": "lunch", "createdAt": "2026-12-26T10:00:00.000Z"}
 NUMBERS = ("name", "brand", "source", "catalogSlug", "hasImage", "barcode", "isLiquid", "kcalPer100", "proteinPer100",
            "fatPer100", "carbsPer100", "servingG", "packageG")

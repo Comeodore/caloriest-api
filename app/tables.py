@@ -36,8 +36,9 @@ NUMBER_1, NUMBER_3 = 1, 3  # digits after the point; a value with more is refuse
 
 CONTRACT = 5
 OLDEST = 3
-ADDED = {}  # (table, field): (the version that brought it, the default)
-REMOVED = {}  # (table, field): (the first version without it, what an older app is sent)
+ADDED = {("profiles", "calculatedForKg"): (4, None)}  # (table, field): (the version that brought it, the default)
+# (table, field): (the first version without it, what an older app is sent)
+REMOVED = {("foods", "emoji"): (5, None), ("recipes", "emoji"): (5, None)}
 COMPUTED = {  # (table, field): (the version that brought it, its kind, the value of a row that an app makes)
     ("recipes", "isReceived"): (3, "bool", False),
     ("recipes", "authorName"): (3, "text", None),
@@ -59,7 +60,7 @@ COLUMNS = {
     "profiles": {
         "displayName": "text", "sex": "text", "dateOfBirth": "date", "heightCm": NUMBER_1, "activity": "text",
         "goal": "text", "targetWeightKg": NUMBER_1, "pacePercent": "int", "manualKcal": "int",
-        "manualProteinG": NUMBER_3, "manualFatG": NUMBER_3, "manualCarbsG": NUMBER_3,
+        "manualProteinG": NUMBER_3, "manualFatG": NUMBER_3, "manualCarbsG": NUMBER_3, "calculatedForKg": NUMBER_1,
     },
     "dailyTargets": {
         "firstDay": "date", "kcal": "int", "proteinG": NUMBER_3, "fatG": NUMBER_3, "carbsG": NUMBER_3,

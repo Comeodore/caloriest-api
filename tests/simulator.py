@@ -24,7 +24,7 @@ from app import sync as server_module
 from app.following import Following, lock_with_readers
 from app.photos import Photos
 from app.sessions import Session
-from app.tables import ADDED_TABLES, COLUMNS, CONTRACT, INSERT_ORDER, OLDEST, REPLACED_BY_INSERT, known_tables
+from app.tables import COLUMNS, CONTRACT, INSERT_ORDER, OLDEST, REPLACED_BY_INSERT, known_fields, known_tables
 from fake_apple import TrustingApple, proof
 from phone import empty_change, key_of
 
@@ -83,8 +83,23 @@ def without_emoji(row):
 
 
 def same(rows, whole):
-    """An app of an older contract has fewer tables, and the ones it has are equal."""
-    return rows == {table: whole[table] for table in rows}
+    """An app of an older contract has fewer tables and fields, and what it has is equal. Its emoji are its own affair."""
+    return all(rows[table].keys() == whole[table].keys() and all(
+        without_emoji(row).items() <= whole[table][key].items() for key, row in rows[table].items()) for table in rows)
+
+
+def not_calculated(profiles):
+    """What an app that does not know the field says of it, and an app that was updated and downloaded nothing since."""
+    return {key: {**row, "calculatedForKg": None} for key, row in profiles.items()}
+
+
+def updated(body):
+    """A change that an older app saved, as the app sends it after its update."""
+    inserts, updates = ({table: [without_emoji(row) for row in rows] for table, rows in body[name].items()}
+                        for name in ("inserts", "updates"))
+    if "profiles" in inserts:
+        inserts["profiles"] = [{"calculatedForKg": None, **row} for row in inserts["profiles"]]
+    return {**body, "inserts": inserts, "updates": updates}
 
 
 def difference(left, right):
@@ -114,7 +129,8 @@ class Account:
                 self.rows[table][key_of(table, row)] = {**self.rows[table][key_of(table, row)], **without_emoji(row)}
         for table, rows in body["inserts"].items():
             for row in rows:
-                self.rows[table][key_of(table, row)] = row
+                newer = {"calculatedForKg": None} if table == "profiles" else {}
+                self.rows[table][key_of(table, row)] = {**newer, **self.rows[table].get(key_of(table, row), {}), **without_emoji(row)}
 
 
 def empty_rows():
@@ -248,8 +264,14 @@ class Truth:
         check(revision > account.revision, "revision_goes_up", f"{account.revision} -> {revision}")
         check((user, self.epoch, change_id) not in self.done_in_epoch, "applied_once", change_id)
         if change_id in self.saved and change_id not in self.rewritten:
-            check(self.saved[change_id][1] == body, "body_is_what_was_saved", change_id)
+            saved = self.saved[change_id][1]
+            check(body in (saved, updated(saved)), "body_is_what_was_saved", change_id)
         before, was_restored = account.rows, not account.touched
+        if before["profiles"].get("", {}).get("calculatedForKg"):
+            self.counts["profiles of which an older app left the newer field alone"] += any(
+                "calculatedForKg" not in row for name in ("inserts", "updates") for row in body[name].get("profiles", []))
+        self.counts["emoji of an older app that were ignored"] += sum(
+            bool(row.get("emoji")) for name in ("inserts", "updates") for rows in body[name].values() for row in rows)
         account.apply(body)
         account.revision, account.touched, account.given_back = revision, True, False
         self.received(user, before, was_restored)
@@ -269,10 +291,10 @@ class Truth:
         origin = max((e for e in lineage if (user, e, lineage[e]) in self.past), key=lambda e: lineage[e], default=None)
         rows, applied = self.past[user, origin, lineage[origin]]
         held = {table: {key_of(table, row): row for row in rows_of} for table, rows_of in sent["data"].items()}
-        # An app that was updated and downloaded nothing since: a table that is new to it is empty in its copy.
-        empty = {table: {} for table in ADDED_TABLES if was_outdated and not held[table]}
-        versions = [{**version, **empty} for version in self.versions[user, origin, lineage[origin]]]
-        rows = next((version for version in versions if same(held, version)), {**rows, **empty})
+        as_held = lambda rows: rows if made_for >= MEASUREMENTS else {  # noqa: E731
+            **rows, "measurements": {}, "profiles": not_calculated(rows["profiles"])}
+        versions = [as_held(version) for version in self.versions[user, origin, lineage[origin]]]
+        rows = next((version for version in versions if same(held, version)), as_held(rows))
         if "measurements" not in held:
             self.counts["measurements that a copy of an older app left alone"] += len(account.rows["measurements"])
         rows = {**account.rows, **{table: rows[table] for table in held}}
@@ -524,6 +546,9 @@ class World:
         if status == 200 and kind != "change":
             check(body["epoch"] == self.truth.epoch, "epoch", "data of another epoch")
             check(list(body["data"]) == known_tables(request["contract"]), "an_app_hears_only_of_its_tables", list(body["data"]))
+            for table, rows in body["data"].items():
+                known = known_fields(table, request["contract"])
+                check(all(row.keys() == known and row.get("emoji") is None for row in rows), "an_app_hears_only_of_its_fields", table)
         if kind == "change" and body.get("reason", "") != "recipes_photo_fkey" and body.get("reason", "").endswith(
                 ("_pkey", "_fkey", "_key", "missing_row", "_fields", "_group")):
             raise Broken(f"only_bad_values_are_refused: {request.get('id')} {body}")
@@ -1013,7 +1038,8 @@ class World:
         name = "onboarding" if not rows["profiles"] else self.random.choice([
             "cart", "cart", "cart", "edit_entry", "rename", "correct", "correct_past", "recipe", "edit_recipe",
             "delete_entry", "delete_food", "delete_recipe", "weight", "target", "plan", "serving", "swap",
-            *["measure"] * (4 if "measurements" in phone.tables else 0)])
+            *(["measure"] * 4 + ["recalculate"] if phone.contract >= MEASUREMENTS else []),
+            *(["emoji"] if phone.contract < NO_EMOJI else [])])
         await getattr(self, "act_" + name)(phone, rows, body)
         if self.random.random() < self.refusals:
             self.spoil(body)
@@ -1088,7 +1114,7 @@ class World:
         body["inserts"]["profiles"] = [{
             "displayName": "Test", "sex": "female", "dateOfBirth": "1990-05-05", "heightCm": 170.5,
             "activity": "light", "goal": "lose", "targetWeightKg": 60.0, "pacePercent": 15, "manualKcal": None,
-            "manualProteinG": None, "manualFatG": None, "manualCarbsG": None}]
+            "manualProteinG": None, "manualFatG": None, "manualCarbsG": None, **self.calculated_for(phone)}]
         await self.act_weight(phone, rows, body)
         await self.act_target(phone, rows, body)
 
@@ -1217,7 +1243,17 @@ class World:
         body["updates"]["profiles"] = [{
             "goal": "maintain", "targetWeightKg": None, "pacePercent": None, "manualKcal": 2000 if manual else None,
             "manualProteinG": 120.0 if manual else None, "manualFatG": 70.0 if manual else None,
-            "manualCarbsG": 200.5 if manual else None}]
+            "manualCarbsG": 200.5 if manual else None, **self.calculated_for(phone)}]
+        await self.act_target(phone, rows, body)
+
+    def calculated_for(self, phone):
+        """Nothing of an app that does not know the field."""
+        if phone and phone.contract < MEASUREMENTS:
+            return {}
+        return {"calculatedForKg": self.random.choice([None, self.number(50, 90, 1)])}
+
+    async def act_recalculate(self, phone, rows, body):
+        body["updates"]["profiles"] = [{"calculatedForKg": self.number(50, 90, 1)}]
         await self.act_target(phone, rows, body)
 
     async def finish(self):

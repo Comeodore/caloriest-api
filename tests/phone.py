@@ -15,7 +15,7 @@ import uuid
 from contextlib import contextmanager
 
 from app.tables import (ADDED, ADDED_TABLES, COLUMNS, COMPUTED, CONTRACT, DELETE_ORDER, INSERT_ORDER, KEY, REMOVED, REPLACED_BY_INSERT,
-                        computed, known_tables, upgraded)
+                        computed, known_fields, known_tables, upgraded)
 
 SCHEMA = """
 CREATE TABLE syncState (
@@ -59,7 +59,7 @@ CREATE INDEX recipe_ingredients_food_idx ON recipeIngredients (foodId);
 CREATE TABLE profiles (
     singleton INTEGER PRIMARY KEY DEFAULT 1 CHECK (singleton = 1), displayName TEXT, sex TEXT, dateOfBirth TEXT,
     heightCm REAL, activity TEXT, goal TEXT, targetWeightKg REAL, pacePercent INTEGER, manualKcal INTEGER,
-    manualProteinG REAL, manualFatG REAL, manualCarbsG REAL
+    manualProteinG REAL, manualFatG REAL, manualCarbsG REAL, calculatedForKg REAL
 );
 CREATE TABLE dailyTargets (firstDay TEXT PRIMARY KEY, kcal INTEGER, proteinG REAL, fatG REAL, carbsG REAL);
 CREATE TABLE weights (day TEXT PRIMARY KEY, kg REAL);
@@ -233,6 +233,12 @@ class Phone:
                 for statement in SCHEMA.split(";\n"):
                     if not any(makes(statement, table) for table in ADDED_TABLES if table not in self.tables):
                         self.db.execute(statement)
+                for (table, field), (since, _) in ADDED.items():
+                    if since > self.contract:
+                        self.db.execute(f"ALTER TABLE {table} DROP COLUMN {field}")
+                for (table, field), (gone, _) in REMOVED.items():
+                    if self.contract < gone:
+                        self.db.execute(f"ALTER TABLE {table} ADD COLUMN {field}")
                 self.db.execute("INSERT INTO syncState (userId, appleSub, contract) VALUES (?, ?, ?)",
                                 (user_id, apple_sub, self.contract))
         self.token = answer["token"]
@@ -533,14 +539,17 @@ class Phone:
                     self._put(table, {**row, **change} if section == "updates" else change)
         return before
 
+    def _kinds(self, table):
+        kinds = {**COLUMNS[table], **{name: kind for name, (_, kind, _) in computed(table).items()},
+                 **{name: None for of, name in REMOVED if of == table}}
+        return {name: kind for name, kind in kinds.items() if name in known_fields(table, self.contract) and name != "ingredients"}
+
     def _read(self, table, key=None):
-        kinds = {**COLUMNS[table], **{name: kind for name, (_, kind, _) in computed(table).items()}}
-        columns = [column for column in kinds if column != "ingredients"]
+        kinds = self._kinds(table)
         where, values = ("", ()) if key is None or not KEY[table] else (f" WHERE {KEY[table]} = ?", (key,))
         rows = []
-        for stored in self.db.execute(f"SELECT {', '.join(columns)} FROM {table}{where} ORDER BY 1", values).fetchall():
-            row = {column: bool(stored[column]) if kinds[column] == "bool" else stored[column]
-                   for column in columns}
+        for stored in self.db.execute(f"SELECT {', '.join(kinds)} FROM {table}{where} ORDER BY 1", values).fetchall():
+            row = {column: bool(stored[column]) if kind == "bool" else stored[column] for column, kind in kinds.items()}
             if table == "recipes":
                 row["ingredients"] = [dict(item) for item in self.db.execute(
                     "SELECT id, foodId, grams FROM recipeIngredients WHERE recipeId = ? ORDER BY position", (row["id"],))]
@@ -558,7 +567,7 @@ class Phone:
         self.db.execute(f"DELETE FROM {table}{where}", values)
 
     def _put(self, table, row):
-        columns = [column for column in [*COLUMNS[table], *computed(table)] if column != "ingredients"]
+        columns = self._kinds(table)
         self.db.execute(f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",
                         [row[column] for column in columns])
         for position, item in enumerate(row.get("ingredients", [])):

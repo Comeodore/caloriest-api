@@ -10,6 +10,7 @@ import pytest
 
 from accounts import database, finish_restore, link, service_pool
 from app.sync import MAX_CHANGE_BYTES
+from app.tables import CONTRACT
 from fake_apple import proof
 from phone import Phone
 from simulator import restored, server_on
@@ -400,9 +401,9 @@ async def an_old_file_that_repeats(server, pool):
         phone.db.close()
 
 
-def person_with(server, folder, name=None):
+def person_with(server, folder, name=None, contract=CONTRACT):
     person = name or str(uuid.uuid4())
-    phone = Phone(f"{folder}/{uuid.uuid4()}.sqlite")
+    phone = Phone(f"{folder}/{uuid.uuid4()}.sqlite", contract=contract)
 
     async def sign_in(who=person):
         _, answer = await server.sign_in(proof(who), phone.local_user(who))
@@ -415,9 +416,33 @@ def person_with(server, folder, name=None):
 
 PROFILE = {"displayName": "Onboarding", "sex": "female", "dateOfBirth": "1990-05-05", "heightCm": 170, "activity": "light",
            "goal": "maintain", "targetWeightKg": None, "pacePercent": None, "manualKcal": None, "manualProteinG": None,
-           "manualFatG": None, "manualCarbsG": None}
+           "manualFatG": None, "manualCarbsG": None, "calculatedForKg": None}
 TARGET = {"kcal": 1500, "proteinG": 1, "fatG": 1, "carbsG": 1}
 weighed = lambda day, kg: {"day": f"2026-01-{day:02}", "kg": kg}
+
+
+async def an_update_of_the_app(server, pool):
+    """The other phone of this person wrote what the older app does not know, and the older app has an unsent change."""
+    with tempfile.TemporaryDirectory() as folder:
+        person = str(uuid.uuid4())
+        newer, sign_in_newer, save_newer = person_with(server, folder, person)
+        older, sign_in_older, save_older = person_with(server, folder, person, contract=3)
+        await sign_in_newer()
+        await sync(newer, server)
+        save_newer(profiles=[{**PROFILE, "calculatedForKg": 70.5}])
+        await sync(newer, server)
+        await sign_in_older()
+        await sync(older, server)
+        assert "calculatedForKg" not in older.rows()["profiles"][""]
+        save_older("updates", profiles=[{"displayName": "Edited"}])
+        older.contract = CONTRACT
+        older.restart()
+        await sync(older, server)
+        assert older.rows()["profiles"][""] == {**PROFILE, "displayName": "Edited", "calculatedForKg": 70.5} and not older.queue()
+        _, copy = await server.data(older.token)
+        assert copy["data"]["profiles"] == [older.rows()["profiles"][""]]
+        newer.db.close()
+        older.db.close()
 
 
 async def account_without_sign_in(server, pool):
@@ -519,7 +544,8 @@ async def a_link_that_a_restore_lost(server, pool):
 
 @pytest.mark.parametrize("case", [
     wrong_content, half_a_copy, definite_answers, limits, queue_over_a_new_copy, a_restored_backup, a_refused_whole_copy,
-    an_old_file_that_repeats, unsent_changes_and_a_link, another_person_on_a_phone_with_unsent_changes, a_link_that_a_restore_lost],
+    an_old_file_that_repeats, an_update_of_the_app, unsent_changes_and_a_link, another_person_on_a_phone_with_unsent_changes,
+    a_link_that_a_restore_lost],
     ids=lambda case: case.__name__)
 def test_answers(on_a_server, case):
     on_a_server(case)
